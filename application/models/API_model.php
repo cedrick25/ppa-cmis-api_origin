@@ -12,11 +12,18 @@
 		private $manualTables = 1;
 		private $manualOfficeId = '';
 		private $manualPpisMisses = 0;
+		private $carryListOnly = false;
+		private $carryInsertOnly = false;
+		private $carryInsertRows = array();
+		private $carryListed = array();
+		private $carryPhase = 0;
+		private $ppisCurlTimeout = 20;
 
 		public function __construct() {
 	        header('Access-Control-Allow-Origin: *');
 	    	header("Access-Control-Allow-Methods: GET, POST, OPTIONS, PUT, DELETE");
 	    	parent::__construct();
+			require_once APPPATH.'libraries/Carry_over_state.php';
 		}
 
 		function backup(){
@@ -2670,7 +2677,7 @@
 			if ($form === 'F5') {
 				return array(
 					array('label' => 'Form 5 Table 1', 'method' => 'migrate_f5t1_v2', 'table' => 'F5T1'),
-					array('label' => 'Form 5 Table 3', 'method' => 'migrate_f5t3_v2', 'table' => 'F5T3'),
+					array('label' => 'Form 5 Table 3', 'method' => 'migrate_f5t3_v2', 'table' => 'F5T3', 'phases' => 2),
 					array('label' => 'Form 5 Table 5', 'method' => 'migrate_f5t5_v2', 'table' => 'F5T5'),
 					array('label' => 'Form 5 Table 7', 'method' => 'migrate_f5t7_v2', 'table' => 'F5T7'),
 					array('label' => 'Form 5 Table 10', 'method' => 'migrate_f5t10_v2', 'table' => 'F5T10'),
@@ -2734,6 +2741,15 @@
 			return is_array($data) ? $data : null;
 		}
 
+		private function carryOverJson($value){
+			$flags = JSON_UNESCAPED_UNICODE;
+			if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+				$flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+			}
+			$json = json_encode($value, $flags);
+			return ($json === false) ? null : $json;
+		}
+
 		private function saveCarryOverRun($runId, $run){
 			$path = $this->carryOverRunPath($runId);
 			if ($path === null) {
@@ -2743,7 +2759,12 @@
 			if (!is_dir($dir)) {
 				mkdir($dir, 0700, true);
 			}
-			file_put_contents($path, json_encode($run), LOCK_EX);
+			$json = $this->carryOverJson($run);
+			if ($json === null) {
+				log_message('error', 'Carry over could not save the run file.');
+				return;
+			}
+			file_put_contents($path, $json, LOCK_EX);
 		}
 
 		private function deleteCarryOverRun($runId){
@@ -2782,6 +2803,16 @@
 			return ' '.implode(', ', $labels).' '.$verb.' for '.$next.'.';
 		}
 
+		private function carryOverQueueMessage($position) {
+			$position = (int) $position;
+			if ($position <= 1) {
+				return 'This office is next. The carry-over will start automatically—just keep this window open.';
+			}
+			$ahead = $position - 1;
+			$offices = ($ahead === 1) ? '1 office ahead' : $ahead.' offices ahead';
+			return $offices.' of this one. The carry-over will start automatically—just keep this window open.';
+		}
+
 		private function flushPpisCarryOverQueue($queued){
 			$keep = $this->carryOverKeep;
 			$this->carryOverKeep = false;
@@ -2800,10 +2831,689 @@
 			$this->carryOverKeep = $keep;
 		}
 
-		private function runCarryOver($form, $payload){
-			@set_time_limit(0);
+		private function carryOverWithGate($fn) {
+			$dir = APPPATH.'cache/cmis_carryover';
+			if (!is_dir($dir)) {
+				mkdir($dir, 0700, true);
+			}
+			$fh = fopen($dir.'/gate.lock', 'c');
+			if (!$fh || !flock($fh, LOCK_EX)) {
+				if ($fh) {
+					fclose($fh);
+				}
+				return array('error' => 'Carry over could not start. Try again.');
+			}
+			$path = $dir.'/gate.json';
+			$gate = array('running' => array(), 'queued' => array());
+			if (is_file($path)) {
+				$decoded = json_decode((string) file_get_contents($path), true);
+				if (is_array($decoded) && isset($decoded['running']) && isset($decoded['queued'])) {
+					$gate = $decoded;
+				}
+			}
+			try {
+				$result = $fn($gate);
+				if (!is_array($result)) {
+					$result = array();
+				}
+				if (isset($result['gate']) && is_array($result['gate'])) {
+					$json = $this->carryOverJson($result['gate']);
+					if ($json !== null) {
+						file_put_contents($path, $json, LOCK_EX);
+					}
+				}
+				if (!empty($result['saveRuns']) && is_array($result['saveRuns'])) {
+					foreach ($result['saveRuns'] as $id => $run) {
+						$this->saveCarryOverRun($id, $run);
+					}
+				}
+				return $result;
+			} finally {
+				flock($fh, LOCK_UN);
+				fclose($fh);
+			}
+		}
+
+		private function carryOverLoadGateRuns($gate) {
+			$runs = array();
+			foreach (array('running', 'queued') as $bucket) {
+				if (!isset($gate[$bucket]) || !is_array($gate[$bucket])) {
+					continue;
+				}
+				foreach ($gate[$bucket] as $job) {
+					if (!isset($job['id'])) {
+						continue;
+					}
+					$loaded = $this->loadCarryOverRun($job['id']);
+					if ($loaded) {
+						$runs[$job['id']] = $this->carryOverNormalizeRun($loaded);
+					}
+				}
+			}
+			return $runs;
+		}
+
+		private function carryOverNormalizeRun($run) {
+			if (!is_array($run)) {
+				return null;
+			}
+			$done = array();
+			if (isset($run['done_steps']) && is_array($run['done_steps'])) {
+				foreach ($run['done_steps'] as $step) {
+					$done[] = (int) $step;
+				}
+			}
+			$run['done_steps'] = $done;
+			$run['only_step'] = Carry_over_state::storedOnlyStep(array_key_exists('only_step', $run) ? $run['only_step'] : null);
+			if (!isset($run['cursor']) || !is_array($run['cursor'])) {
+				$start = ($run['only_step'] === null) ? 0 : (int) $run['only_step'];
+				$run['cursor'] = array('step' => $start, 'phase' => 0, 'offset' => 0);
+			}
+			$run['cursor']['step'] = (int) $run['cursor']['step'];
+			$run['cursor']['phase'] = isset($run['cursor']['phase']) ? (int) $run['cursor']['phase'] : 0;
+			$run['cursor']['offset'] = isset($run['cursor']['offset']) ? (int) $run['cursor']['offset'] : 0;
+			if (!isset($run['ppis']) || !is_array($run['ppis'])) {
+				$run['ppis'] = array();
+			}
+			if (!isset($run['lists']) || !is_array($run['lists'])) {
+				$run['lists'] = array();
+			}
+			if (!isset($run['ppis_misses'])) {
+				$run['ppis_misses'] = 0;
+			}
+			if (!isset($run['ppis_ready'])) {
+				$run['ppis_ready'] = false;
+			}
+			if (!isset($run['tick'])) {
+				$run['tick'] = 0;
+			}
+			if (!isset($run['status']) || $run['status'] === '') {
+				$run['status'] = 'running';
+			}
+			if (!array_key_exists('active', $run)) {
+				$run['active'] = null;
+			}
+			return $run;
+		}
+
+		private function carryOverReadOnlyStep($payload, $plan) {
+			if (!isset($payload->onlyStep) || $payload->onlyStep === null || $payload->onlyStep === '') {
+				return null;
+			}
+			if (is_bool($payload->onlyStep) || !is_numeric($payload->onlyStep) || (int) $payload->onlyStep != $payload->onlyStep) {
+				return false;
+			}
+			$only = (int) $payload->onlyStep;
+			if ($only < 0 || $only >= count($plan)) {
+				return false;
+			}
+			return $only;
+		}
+
+		private function carryOverReadOffset($payload) {
+			if (!isset($payload->offset) || $payload->offset === null || $payload->offset === '') {
+				return 0;
+			}
+			if (is_bool($payload->offset) || !is_numeric($payload->offset) || (int) $payload->offset != $payload->offset || (int) $payload->offset < 0) {
+				return false;
+			}
+			return (int) $payload->offset;
+		}
+
+		private function carryOverSliceMeta($run) {
+			$step = isset($run['cursor']['step']) ? (int) $run['cursor']['step'] : 0;
+			$phase = isset($run['cursor']['phase']) ? (int) $run['cursor']['phase'] : 0;
+			$key = $step.':'.$phase;
+			$total = (isset($run['lists'][$key]) && is_array($run['lists'][$key])) ? count($run['lists'][$key]) : 0;
+			$offset = isset($run['cursor']['offset']) ? (int) $run['cursor']['offset'] : 0;
+			$done = ($total > 0) ? min($offset, $total) : 0;
+			return array($done, $total);
+		}
+
+		private function carryOverView($plan, $run, $gate, $runId, $asChunk, $labelStep = null) {
+			$stepCount = count($plan);
+			list($done, $total, $finished) = Carry_over_state::progress($run, $stepCount);
+			$cursorStep = isset($run['cursor']['step']) ? (int) $run['cursor']['step'] : 0;
+			$shown = ($labelStep === null) ? $cursorStep : (int) $labelStep;
+			if (!isset($plan[$shown])) {
+				$shown = $cursorStep;
+			}
+			$label = isset($plan[$shown]) ? $plan[$shown]['label'] : 'Carry over';
+			$tableFinished = Carry_over_state::stepIsDone($run, $shown);
+			$claim = 'none';
+			if (isset($run['active']['expires_at']) && (int) $run['active']['expires_at'] > time()) {
+				$claim = 'active';
+			} else if (!empty($run['active'])) {
+				$claim = 'expired';
+			}
+			if ($finished || (isset($run['status']) && $run['status'] === 'finished')) {
+				$status = 'SUCCESS';
+			} else if ($asChunk) {
+				$status = 'SUCCESS';
+			} else if (isset($run['status']) && $run['status'] === 'queued') {
+				$status = 'QUEUED';
+			} else {
+				$status = 'RUNNING';
+			}
+			$message = $finished ? 'CARRYOVER SUCCESSFULLY' : ($tableFinished ? $label.' complete' : $label);
+			if ($finished) {
+				$misses = isset($run['ppis_misses']) ? (int) $run['ppis_misses'] : 0;
+				if ($misses === 1) {
+					$message .= ' 1 docket was not created in PPIS.';
+				} else if ($misses > 1) {
+					$message .= ' '.$misses.' dockets were not created in PPIS.';
+				}
+			}
+			list($sliceDone, $sliceTotal) = $this->carryOverSliceMeta($run);
+			$body = array(
+				'status' => $status,
+				'message' => $message,
+				'label' => $label,
+				'done' => $done,
+				'total' => $total,
+				'finished' => $finished,
+				'tableFinished' => $tableFinished,
+				'step' => isset($run['cursor']['step']) ? (int) $run['cursor']['step'] : 0,
+				'offset' => isset($run['cursor']['offset']) ? (int) $run['cursor']['offset'] : 0,
+				'phase' => isset($run['cursor']['phase']) ? (int) $run['cursor']['phase'] : 0,
+				'tick' => isset($run['tick']) ? (int) $run['tick'] : 0,
+				'claim' => $claim,
+				'done_steps' => array_values($run['done_steps']),
+				'ppisMisses' => isset($run['ppis_misses']) ? (int) $run['ppis_misses'] : 0,
+				'ppisLeft' => (isset($run['ppis']) && is_array($run['ppis'])) ? count($run['ppis']) : 0,
+				'sliceDone' => $sliceDone,
+				'sliceTotal' => $sliceTotal,
+			);
+			if (!$asChunk && isset($run['status']) && $run['status'] === 'queued' && !$finished) {
+				$position = Carry_over_state::position($gate, $runId);
+				$body['status'] = 'QUEUED';
+				$body['position'] = $position;
+				$body['message'] = $this->carryOverQueueMessage($position);
+			}
+			return $body;
+		}
+
+		private function carryOverPrepareRun($gate, $runs, $form, $payload, $next, $step, $runId, $only, $create) {
+			$run = isset($runs[$runId]) ? $runs[$runId] : null;
+			if ($run === null) {
+				$loaded = $this->loadCarryOverRun($runId);
+				if ($loaded) {
+					$run = $this->carryOverNormalizeRun($loaded);
+				}
+			}
+			if ($run === null) {
+				if (!$create) {
+					return array('error' => 'Carry over could not continue this run. Tables that already finished were saved.');
+				}
+				$startStep = ($only === null) ? 0 : (int) $only;
+				if ((int) $step !== $startStep) {
+					return array('error' => 'Carry over could not continue this run. Tables that already finished were saved.');
+				}
+				$run = Carry_over_state::blankRun($form, $payload->field_office, $payload->Y_M, $next, $only, time());
+			}
+			if ($run['form'] !== $form || $run['field_office'] !== $payload->field_office || $run['Y_M'] !== $payload->Y_M || $run['next'] !== $next) {
+				return array('error' => 'The carry over run does not match this form.');
+			}
+			if ($only !== null && $run['only_step'] !== null && (int) $run['only_step'] !== (int) $only) {
+				return array('error' => 'The carry over run does not match this form.');
+			}
+			$run = Carry_over_state::skipFinishedCursor($run, count($this->carryOverPlan($form)));
+			return array('run' => $run);
+		}
+
+		private function carryOverStatus($form, $payload, $next, $step, $runId, $only) {
+			$locked = $this->carryOverWithGate(function ($gate) use ($form, $payload, $next, $step, $runId, $only) {
+				$runs = $this->carryOverLoadGateRuns($gate);
+				$now = time();
+				list($gate, $runs) = Carry_over_state::touch($gate, $runs, $runId, $now);
+				$prepared = $this->carryOverPrepareRun($gate, $runs, $form, $payload, $next, $step, $runId, $only, false);
+				if (isset($prepared['error'])) {
+					return array('gate' => $gate, 'saveRuns' => $runs, 'error' => $prepared['error']);
+				}
+				$run = $prepared['run'];
+				if (isset($run['status']) && $run['status'] === 'cancelled') {
+					return array('out' => 'cancelled');
+				}
+				list($doneSteps, $totalSteps, $finished) = Carry_over_state::progress($run, count($this->carryOverPlan($form)));
+				if ($finished) {
+					$run['status'] = 'finished';
+					$gate = Carry_over_state::release($gate, $runId);
+				}
+				$runs[$runId] = $run;
+				return array('gate' => $gate, 'saveRuns' => $runs, 'run' => $run);
+			});
+			if (isset($locked['out']) && $locked['out'] === 'cancelled') {
+				return json_encode(array(
+					'status' => 'CANCELLED',
+					'message' => 'This office left the line. The form is New again.',
+					'finished' => false,
+				));
+			}
+			if (isset($locked['error']) && !isset($locked['run'])) {
+				return $this->carryOverFail($locked['error']);
+			}
+			if (!isset($locked['run'])) {
+				return $this->carryOverFail(isset($locked['error']) ? $locked['error'] : 'Carry over could not continue this run. Tables that already finished were saved.');
+			}
+			$plan = $this->carryOverPlan($form);
+			return json_encode($this->carryOverView($plan, $locked['run'], $locked['gate'], $runId, false));
+		}
+
+		private function returnFormApprovalToNew($approvalId, $formTable, $ym, $office, $officeId, $updatedBy) {
+			$db = $this->load->database('expansion', TRUE);
+			if (!$db) {
+				return 'blocked';
+			}
+			$query = $db->query(
+				'SELECT approval_status, form_table, y_m, field_office_name, field_office_id FROM form_approval WHERE id = ? AND status = 1 LIMIT 1',
+				array((int) $approvalId)
+			);
+			if (!$query) {
+				return 'blocked';
+			}
+			$row = $query->row_array();
+			if (!$row) {
+				return 'blocked';
+			}
+			if ((string) $row['form_table'] !== (string) $formTable || (string) $row['y_m'] !== (string) $ym) {
+				return 'blocked';
+			}
+			$nameOk = ((string) $row['field_office_name'] === (string) $office);
+			$idOk = ($officeId !== '' && (string) $row['field_office_id'] === (string) $officeId);
+			if (!$nameOk && !$idOk) {
+				return 'blocked';
+			}
+			if ((string) $row['approval_status'] === 'NEW') {
+				return 'already';
+			}
+			if ((string) $row['approval_status'] !== 'APPROVED') {
+				return 'blocked';
+			}
+			$updated = $db->query(
+				"UPDATE form_approval SET approval_status = ?, approval_date = NULL, approver_id = NULL, updated_by = ?, updated_date = ? WHERE id = ? AND approval_status = 'APPROVED' AND form_table = ? AND y_m = ? AND status = 1",
+				array('NEW', $updatedBy, date('Y-m-d H:i:s'), (int) $approvalId, $formTable, $ym)
+			);
+			if (!$updated || (int) $db->affected_rows() !== 1) {
+				return 'blocked';
+			}
+			return 'updated';
+		}
+
+		private function carryOverCancel($form, $payload, $next, $step, $runId, $only) {
+			$approvalId = isset($payload->approvalId) ? (int) $payload->approvalId : 0;
+			$formTable = isset($payload->formTable) ? (string) $payload->formTable : '';
+			if ($approvalId <= 0 || ($form !== 'F5' && $form !== 'F21') || $formTable !== $form) {
+				return $this->carryOverFail('The form to return to New was not found.');
+			}
+			$officeId = isset($payload->officeId) ? preg_replace('/[^A-Za-z0-9_-]/', '', (string) $payload->officeId) : '';
+			$updatedBy = isset($payload->updatedBy) ? substr(preg_replace('/[^A-Za-z0-9_-]/', '', (string) $payload->updatedBy), 0, 64) : '';
+			$locked = $this->carryOverWithGate(function ($gate) use ($form, $payload, $next, $step, $runId, $only, $approvalId, $formTable, $officeId, $updatedBy) {
+				$runs = $this->carryOverLoadGateRuns($gate);
+				$now = time();
+				list($gate, $runs) = Carry_over_state::reap($gate, $runs, $now);
+				$prepared = $this->carryOverPrepareRun($gate, $runs, $form, $payload, $next, $step, $runId, $only, false);
+				if (isset($prepared['error'])) {
+					return array('error' => $prepared['error']);
+				}
+				$run = $prepared['run'];
+				if (isset($run['status']) && $run['status'] === 'cancelled') {
+					return array('out' => 'cancelled');
+				}
+				$runs[$runId] = $run;
+				$decision = Carry_over_state::cancelQueued($gate, $runs, $runId, $now);
+				if ($decision['type'] === 'running') {
+					return array('out' => 'running');
+				}
+				list($ignoredDone, $ignoredTotal, $finished) = Carry_over_state::progress($run, count($this->carryOverPlan($form)));
+				if ($finished || (isset($run['status']) && $run['status'] === 'finished')) {
+					return array('out' => 'absent');
+				}
+				if ($decision['type'] !== 'cancelled') {
+					$run['status'] = 'cancelled';
+					$run['active'] = null;
+					$run['touched_at'] = $now;
+					$gate = Carry_over_state::release($gate, $runId);
+					$decision = array('gate' => $gate, 'runs' => $runs);
+					$decision['runs'][$runId] = $run;
+				}
+				$saved = $this->returnFormApprovalToNew($approvalId, $formTable, $payload->Y_M, $payload->field_office, $officeId, $updatedBy);
+				if ($saved !== 'updated' && $saved !== 'already') {
+					return array('out' => 'approval');
+				}
+				return array(
+					'gate' => $decision['gate'],
+					'saveRuns' => $decision['runs'],
+					'out' => 'cancelled',
+				);
+			});
+			if (isset($locked['out']) && $locked['out'] === 'cancelled') {
+				return json_encode(array(
+					'status' => 'CANCELLED',
+					'message' => 'This office left the line. The form is New again.',
+					'finished' => false,
+				));
+			}
+			if (isset($locked['out']) && $locked['out'] === 'running') {
+				return json_encode(array(
+					'status' => 'RUNNING',
+					'message' => 'Carry over has started for this office.',
+					'finished' => false,
+				));
+			}
+			if (isset($locked['out']) && $locked['out'] === 'absent') {
+				return json_encode(array(
+					'status' => 'ABSENT',
+					'message' => 'This office is no longer waiting.',
+					'finished' => false,
+				));
+			}
+			if (isset($locked['out']) && $locked['out'] === 'approval') {
+				return $this->carryOverFail('The form could not be returned to New. This office is still waiting.');
+			}
+			return $this->carryOverFail(isset($locked['error']) ? $locked['error'] : 'The form could not be returned to New. This office is still waiting.');
+		}
+
+		private function carryOverBusy($reason, $message, $run, $plan) {
+			$shown = isset($run['cursor']['step']) ? (int) $run['cursor']['step'] : 0;
+			$label = isset($plan[$shown]) ? $plan[$shown]['label'] : 'Carry over';
+			list($done, $total, $finished) = Carry_over_state::progress($run, count($plan));
+			list($sliceDone, $sliceTotal) = $this->carryOverSliceMeta($run);
+			return json_encode(array(
+				'status' => 'BUSY',
+				'reason' => $reason,
+				'message' => $message,
+				'label' => $label,
+				'done' => $done,
+				'total' => $total,
+				'finished' => false,
+				'tableFinished' => false,
+				'step' => isset($run['cursor']['step']) ? (int) $run['cursor']['step'] : 0,
+				'offset' => isset($run['cursor']['offset']) ? (int) $run['cursor']['offset'] : 0,
+				'phase' => isset($run['cursor']['phase']) ? (int) $run['cursor']['phase'] : 0,
+				'tick' => isset($run['tick']) ? (int) $run['tick'] : 0,
+				'claim' => ($reason === 'active') ? 'active' : 'none',
+				'done_steps' => isset($run['done_steps']) ? array_values($run['done_steps']) : array(),
+				'sliceDone' => $sliceDone,
+				'sliceTotal' => $sliceTotal,
+			));
+		}
+
+		private function carryOverQueued($run, $plan, $position) {
+			$shown = isset($run['cursor']['step']) ? (int) $run['cursor']['step'] : 0;
+			$label = isset($plan[$shown]) ? $plan[$shown]['label'] : 'Carry over';
+			$position = (int) $position;
+			$message = $this->carryOverQueueMessage($position);
+			list($done, $total, $finished) = Carry_over_state::progress($run, count($plan));
+			list($sliceDone, $sliceTotal) = $this->carryOverSliceMeta($run);
+			return json_encode(array(
+				'status' => 'QUEUED',
+				'position' => $position,
+				'message' => $message,
+				'label' => $label,
+				'done' => $done,
+				'total' => $total,
+				'finished' => false,
+				'tableFinished' => false,
+				'step' => isset($run['cursor']['step']) ? (int) $run['cursor']['step'] : 0,
+				'offset' => isset($run['cursor']['offset']) ? (int) $run['cursor']['offset'] : 0,
+				'phase' => isset($run['cursor']['phase']) ? (int) $run['cursor']['phase'] : 0,
+				'tick' => isset($run['tick']) ? (int) $run['tick'] : 0,
+				'claim' => 'none',
+				'done_steps' => isset($run['done_steps']) ? array_values($run['done_steps']) : array(),
+				'sliceDone' => $sliceDone,
+				'sliceTotal' => $sliceTotal,
+			));
+		}
+
+		private function carryOverDoUnit($payload, $run, $plan) {
+			$stepCount = count($plan);
+			$step = (int) $run['cursor']['step'];
+			if (!isset($plan[$step])) {
+				return array('failed' => true, 'run' => $run, 'labelStep' => $step);
+			}
+			$phase = (int) $run['cursor']['phase'];
+			$offset = (int) $run['cursor']['offset'];
+			$spec = $plan[$step];
+			$phases = isset($spec['phases']) ? (int) $spec['phases'] : 1;
+			$key = $step.':'.$phase;
+			if (!empty($run['ppis_ready'])) {
+				if (empty($run['ppis'])) {
+					$run['ppis_ready'] = false;
+					$run = Carry_over_state::afterTableDone($run, $stepCount);
+					$run['tick'] = (int) $run['tick'] + 1;
+					return array('failed' => false, 'run' => $run, 'labelStep' => $step);
+				}
+				$item = array_shift($run['ppis']);
+				$this->ppisCurlTimeout = 8;
+				$this->carryOverKeep = false;
+				$ok = false;
+				if (is_array($item) && count($item) >= 3) {
+					if ($item[0] === 't1') {
+						$ok = $this->pushF5T1CarryOverToPpis($item[1], $item[2]);
+					} else {
+						$ok = $this->pushF5T5CarryOverToPpis($item[1], $item[2]);
+					}
+				} else {
+					log_message('error', 'PPIS carry-over skipped, missing office or docket: ');
+				}
+				$this->ppisCurlTimeout = 20;
+				$run = Carry_over_state::notePpis($run, $ok, $stepCount);
+				return array('failed' => false, 'run' => $run, 'labelStep' => $step);
+			}
+			if (!isset($run['lists'][$key]) || !is_array($run['lists'][$key])) {
+				$this->carryListOnly = true;
+				$this->carryInsertOnly = false;
+				$this->carryPhase = $phase;
+				$this->carryListed = array();
+				$this->ppisCarryOverQueue = array();
+				try {
+					$this->{$spec['method']}($payload);
+				} catch (Throwable $e) {
+					$this->carryListOnly = false;
+					log_message('error', 'Carry over failed at '.$spec['label']);
+					return array('failed' => true, 'run' => $run, 'labelStep' => $step);
+				}
+				$this->carryListOnly = false;
+				$run['lists'][$key] = array_values($this->carryListed);
+			}
+			$list = $run['lists'][$key];
+			if ($offset >= count($list)) {
+				if ($phase + 1 < $phases) {
+					$run['cursor']['phase'] = $phase + 1;
+					$run['cursor']['offset'] = 0;
+				} else if (!empty($run['ppis'])) {
+					$run['ppis_ready'] = true;
+				} else {
+					$run = Carry_over_state::afterTableDone($run, $stepCount);
+				}
+				$run['tick'] = (int) $run['tick'] + 1;
+				return array('failed' => false, 'run' => $run, 'labelStep' => $step);
+			}
+			$slice = array_slice($list, $offset, Carry_over_state::$chunkSize);
+			$this->ppisCarryOverQueue = array();
+			$this->carryOverKeep = true;
+			$this->carryInsertOnly = true;
+			$this->carryInsertRows = $slice;
+			$this->carryPhase = $phase;
+			$this->db->trans_begin();
+			$failed = false;
+			try {
+				$this->{$spec['method']}($payload);
+			} catch (Throwable $e) {
+				$failed = true;
+				log_message('error', 'Carry over failed at '.$spec['label']);
+			}
+			$this->carryInsertOnly = false;
+			if ($failed || $this->db->trans_status() === FALSE) {
+				$this->db->trans_rollback();
+				$this->carryOverKeep = false;
+				$this->ppisCarryOverQueue = array();
+				return array('failed' => true, 'run' => $run, 'labelStep' => $step);
+			}
+			$this->db->trans_commit();
+			$this->carryOverKeep = false;
+			$queued = $this->ppisCarryOverQueue;
+			$this->ppisCarryOverQueue = array();
+			$run = Carry_over_state::noteSlice($run, $phases, count($slice), $queued, $stepCount);
+			return array('failed' => false, 'run' => $run, 'labelStep' => $step);
+		}
+
+		private function carryOverApplyOutcome($runId, $outcome, $finished) {
+			return $this->carryOverWithGate(function ($gate) use ($runId, $outcome, $finished) {
+				$runs = $this->carryOverLoadGateRuns($gate);
+				$now = time();
+				$fresh = isset($runs[$runId]) ? $runs[$runId] : $this->carryOverNormalizeRun($this->loadCarryOverRun($runId));
+				if (!$fresh) {
+					$fresh = $outcome['run'];
+				}
+				$worked = $outcome['run'];
+				$fresh['cursor'] = $worked['cursor'];
+				$fresh['done_steps'] = $worked['done_steps'];
+				$fresh['ppis'] = $worked['ppis'];
+				$fresh['ppis_misses'] = $worked['ppis_misses'];
+				$fresh['ppis_ready'] = $worked['ppis_ready'];
+				$fresh['lists'] = $worked['lists'];
+				$fresh['tick'] = $worked['tick'];
+				$fresh['status'] = $worked['status'];
+				$fresh['only_step'] = $worked['only_step'];
+				$fresh['active'] = null;
+				$fresh['touched_at'] = $now;
+				$runs[$runId] = $fresh;
+				if ($finished || (isset($fresh['status']) && $fresh['status'] === 'finished')) {
+					$fresh['status'] = 'finished';
+					$runs[$runId] = $fresh;
+					$gate = Carry_over_state::release($gate, $runId);
+				} else {
+					list($gate, $runs) = Carry_over_state::clearActive($gate, $runs, $runId, $now);
+					$runs[$runId] = $fresh;
+				}
+				return array('gate' => $gate, 'saveRuns' => $runs, 'run' => $fresh);
+			});
+		}
+
+		private function carryOverChunk($form, $payload, $next, $step, $runId, $offset, $only) {
+			$plan = $this->carryOverPlan($form);
+			$locked = $this->carryOverWithGate(function ($gate) use ($form, $payload, $next, $step, $runId, $offset, $only, $plan) {
+				$runs = $this->carryOverLoadGateRuns($gate);
+				$now = time();
+				list($gate, $runs) = Carry_over_state::reap($gate, $runs, $now);
+				$prepared = $this->carryOverPrepareRun($gate, $runs, $form, $payload, $next, $step, $runId, $only, true);
+				if (isset($prepared['error'])) {
+					return array('gate' => $gate, 'saveRuns' => $runs, 'error' => $prepared['error']);
+				}
+				$run = $prepared['run'];
+				if (isset($run['status']) && $run['status'] === 'cancelled') {
+					return array('gate' => $gate, 'saveRuns' => $runs, 'out' => 'cancelled', 'run' => $run);
+				}
+				list($done, $total, $finished) = Carry_over_state::progress($run, count($plan));
+				if ($finished) {
+					$run['status'] = 'finished';
+					$gate = Carry_over_state::release($gate, $runId);
+					$runs[$runId] = $run;
+					return array('gate' => $gate, 'saveRuns' => $runs, 'out' => 'done', 'run' => $run);
+				}
+				if (!Carry_over_state::matchesCursor($run, $step, $offset)) {
+					$run['touched_at'] = $now;
+					if (isset($runs[$runId]) || $this->loadCarryOverRun($runId)) {
+						$runs[$runId] = $run;
+					}
+					return array('gate' => $gate, 'saveRuns' => $runs, 'out' => 'sync', 'run' => $run);
+				}
+				$decision = Carry_over_state::admit($gate, $runs, $runId, $run, $now);
+				return array(
+					'gate' => $decision['gate'],
+					'saveRuns' => $decision['runs'],
+					'out' => $decision['type'],
+					'run' => $decision['run'],
+					'position' => $decision['position'],
+				);
+			});
+			if (isset($locked['error']) && !isset($locked['run'])) {
+				return $this->carryOverFail($locked['error']);
+			}
+			if (!isset($locked['out'])) {
+				return $this->carryOverFail(isset($locked['error']) ? $locked['error'] : 'Carry over could not start. Try again.');
+			}
+			$run = $locked['run'];
+			if ($locked['out'] === 'busy-office') {
+				return $this->carryOverBusy('office', 'A carry over for this field office is already in progress.', $run, $plan);
+			}
+			if ($locked['out'] === 'busy-active') {
+				return $this->carryOverBusy('active', 'Carry over is still working on this table.', $run, $plan);
+			}
+			if ($locked['out'] === 'cancelled') {
+				return json_encode(array(
+					'status' => 'CANCELLED',
+					'message' => 'This office left the line. The form is New again.',
+					'finished' => false,
+				));
+			}
+			if ($locked['out'] === 'queued') {
+				return $this->carryOverQueued($run, $plan, $locked['position']);
+			}
+			if ($locked['out'] === 'done' || $locked['out'] === 'sync') {
+				return json_encode($this->carryOverView($plan, $run, $locked['gate'], $runId, true));
+			}
+			$outcome = $this->carryOverDoUnit($payload, $run, $plan);
+			if (!empty($outcome['failed'])) {
+				$failedLock = $this->carryOverWithGate(function ($gate) use ($runId) {
+					$runs = $this->carryOverLoadGateRuns($gate);
+					$now = time();
+					list($gate, $runs) = Carry_over_state::clearActive($gate, $runs, $runId, $now);
+					return array('gate' => $gate, 'saveRuns' => $runs);
+				});
+				$saved = isset($run['done_steps']) ? $run['done_steps'] : array();
+				return json_encode(array(
+					'status' => 'FAILED',
+					'message' => 'Carry over failed at '.$plan[(int) $outcome['labelStep']]['label'].'.'.$this->carryOverSavedSentence($plan, $saved, $run['next']),
+					'label' => $plan[(int) $outcome['labelStep']]['label'],
+					'step' => (int) $run['cursor']['step'],
+					'offset' => (int) $run['cursor']['offset'],
+					'done' => count($saved),
+					'total' => count($plan),
+					'finished' => false,
+					'tableFinished' => false,
+				));
+			}
+			list($doneCount, $totalCount, $finished) = Carry_over_state::progress($outcome['run'], count($plan));
+			$applied = $this->carryOverApplyOutcome($runId, $outcome, $finished);
+			if (isset($applied['error'])) {
+				return $this->carryOverFail($applied['error']);
+			}
+			return json_encode($this->carryOverView($plan, $applied['run'], $applied['gate'], $runId, true, $outcome['labelStep']));
+		}
+
+		private function runManualChunk($form, $step, $payload) {
+			if (!is_object($payload)) {
+				$payload = new stdClass();
+			}
+			if (!isset($payload->field_office) && isset($_GET['field'])) {
+				$payload->field_office = $_GET['field'];
+			}
+			if (!isset($payload->Y_M) && isset($_GET['date'])) {
+				$payload->Y_M = $_GET['date'];
+			}
+			if (!isset($payload->officeId) && isset($_GET['officeId'])) {
+				$payload->officeId = $_GET['officeId'];
+			}
+			if (!isset($payload->runId) && isset($_GET['runId'])) {
+				$payload->runId = $_GET['runId'];
+			}
+			if (!isset($payload->step)) {
+				$payload->step = $step;
+			}
+			if (!isset($payload->offset)) {
+				$payload->offset = isset($_GET['offset']) ? $_GET['offset'] : 0;
+			}
+			$payload->onlyStep = $step;
+			return $this->runCarryOver($form, $payload);
+		}
+
+		private function runCarryOver($form, $payload) {
 			$this->carryOverKeep = false;
 			$this->ppisCarryOverQueue = array();
+			$this->carryListOnly = false;
+			$this->carryInsertOnly = false;
 			if (!is_object($payload)) {
 				return $this->carryOverFail('The carry over request is not valid.');
 			}
@@ -2834,71 +3544,24 @@
 			if ($step < 0 || $step >= count($plan)) {
 				return $this->carryOverFail('The carry over step is not valid.');
 			}
-			$run = $this->loadCarryOverRun($runId);
-			if ($run === null) {
-				if ($step !== 0) {
-					return $this->carryOverFail('Carry over could not continue this run. Tables that already finished were saved.');
-				}
-				$run = $this->startCarryOverRun($form, $payload, $next, $runId);
+			$only = $this->carryOverReadOnlyStep($payload, $plan);
+			if ($only === false) {
+				return $this->carryOverFail('The carry over step is not valid.');
 			}
-			if ($run['form'] !== $form || $run['field_office'] !== $payload->field_office || $run['Y_M'] !== $payload->Y_M || $run['next'] !== $next) {
-				return $this->carryOverFail('The carry over run does not match this form.');
+			$offset = $this->carryOverReadOffset($payload);
+			if ($offset === false) {
+				return $this->carryOverFail('The carry over step is not valid.');
 			}
-			if (in_array($step, $run['done_steps'], true)) {
-				return json_encode(array(
-					'status' => 'SUCCESS',
-					'message' => $plan[$step]['label'].' complete',
-					'label' => $plan[$step]['label'],
-					'done' => $step + 1,
-					'total' => count($plan),
-					'finished' => count($run['done_steps']) >= count($plan),
-				));
+			$action = isset($payload->action) ? (string) $payload->action : '';
+			if ($action === 'cancel') {
+				return $this->carryOverCancel($form, $payload, $next, $step, $runId, $only);
 			}
-
-			$this->ppisCarryOverQueue = array();
-			$this->carryOverKeep = true;
-			$this->db->trans_begin();
-			$failed = false;
-			try {
-				$this->{$plan[$step]['method']}($payload);
-			} catch (Throwable $e) {
-				$failed = true;
-				log_message('error', 'Carry over failed at '.$plan[$step]['label']);
+			if ($action === 'status') {
+				return $this->carryOverStatus($form, $payload, $next, $step, $runId, $only);
 			}
-			if ($failed || $this->db->trans_status() === FALSE) {
-				$this->db->trans_rollback();
-				$this->carryOverKeep = false;
-				$this->ppisCarryOverQueue = array();
-				$this->saveCarryOverRun($runId, $run);
-				return json_encode(array(
-					'status' => 'FAILED',
-					'message' => 'Carry over failed at '.$plan[$step]['label'].'.'.$this->carryOverSavedSentence($plan, $run['done_steps'], $run['next']),
-					'label' => $plan[$step]['label'],
-					'step' => $step,
-					'done' => count($run['done_steps']),
-					'total' => count($plan),
-					'finished' => false,
-				));
-			}
-			$this->db->trans_commit();
-			$this->carryOverKeep = false;
-			$this->flushPpisCarryOverQueue($this->ppisCarryOverQueue);
-			$this->ppisCarryOverQueue = array();
-			$run['done_steps'][] = $step;
-			$finished = ($step + 1) >= count($plan);
-			if ($finished) {
-				$this->deleteCarryOverRun($runId);
-			} else {
-				$this->saveCarryOverRun($runId, $run);
-			}
-			return json_encode(array(
-				'status' => 'SUCCESS',
-				'message' => $finished ? 'CARRYOVER SUCCESSFULLY' : $plan[$step]['label'].' complete',
-				'label' => $plan[$step]['label'],
-				'done' => $step + 1,
-				'total' => count($plan),
-				'finished' => $finished,
-			));
+			@set_time_limit(Carry_over_state::$execLimit);
+			@ini_set('max_execution_time', (string) Carry_over_state::$execLimit);
+			return $this->carryOverChunk($form, $payload, $next, $step, $runId, $offset, $only);
 		}
 
 		public function migrate_trigger($payload){
@@ -2955,7 +3618,7 @@
 			curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 			curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-			curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+			curl_setopt($ch, CURLOPT_TIMEOUT, $this->ppisCurlTimeout);
 			$body = curl_exec($ch);
 			$errno = curl_errno($ch);
 			$http = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -3004,7 +3667,7 @@
 			curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 			curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-			curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+			curl_setopt($ch, CURLOPT_TIMEOUT, $this->ppisCurlTimeout);
 			$body = curl_exec($ch);
 			$errno = curl_errno($ch);
 			$http = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -3017,6 +3680,15 @@
 		}
 
 		public function migrate_f5t1_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f5t1_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -3038,7 +3710,6 @@
 				}
 			}
 
-			$this->db->reconnect();
 			$query = $this->db->query("SELECT docket_no,petitioner,date_rcv,investigating_officer,field_office,field_office_id FROM F5T1 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
 
 			if($query){
@@ -3053,7 +3724,6 @@
 
 			// var_dump($array1);
 			// exit();
-			$this->db->reconnect();
 			//F5 T2 (INSERT TO T1)
 			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
 
@@ -3067,7 +3737,6 @@
 					
 				}
 			}
-			$this->db->reconnect();
 			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_NOTACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
 
 			if($query){
@@ -3090,12 +3759,16 @@
 
 			#var_dump($result);
 
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f5t1_v2:
 			foreach($result as $key => $value){
 				$officeId = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $this->resolveF5T1OfficeId($value, $fallbackOfficeId));
 				if ($officeId !== '') {
 					$value['field_office_id'] = $officeId;
 				}
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F5T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				if($query_check){
@@ -3106,7 +3779,6 @@
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
 
-						$this->db->reconnect();
 						// $sql = "INSERT INTO F5T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner']."',docket_no='".$value['docket_no']."', date_rcv = '".$value['date_rcv'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
 						// #echo $sql;
 						// $query_insert = $this->db->query($sql);
@@ -3128,7 +3800,6 @@
 						$sql .= ", status = 1, source = 2, created_by = 0";
 						#echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 						if ($query_insert) {
 							$this->pushF5T1CarryOverToPpis($value, $officeId);
 						}
@@ -3142,122 +3813,102 @@
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
-			$datenow = date("Y-m-d H:i:s");
-			//F5 T2 ACTED to T3
-
-			// echo "\n\nTransferring from F5 T2 Acted to F5 T3 Started....";
-
 			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			// echo "\nTransferring to date: ".$date_transfer."\n";
-			
-			$query = $this->db->query("SELECT * FROM F5T2_ACTED WHERE field_office = '".$field_office."' and transfer_date is NULL and Y_M = '".$Y_M."' AND status = 1");
+			$phase = (int) $this->carryPhase;
+			$full = !$this->carryListOnly && !$this->carryInsertOnly;
 
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-			foreach($array1 as $key => $value){
-				
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						// echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-
-
-						$this->db->reconnect();
-						$query_check2 = $this->db->query("SELECT docket_no FROM F5T4 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$Y_M."' AND status = 1");
-
-						
-						if($query_check2){
-							if($query_check2->num_rows() > 0){
-								// echo "\n".$value['docket_no']." ALREADY EXISTS...";
-							}else{
-
-
-								//INSERT
-								$datenow = date("Y-m-d H:i:s");
-								// echo "\nINSERTING ".$value['docket_no']."...";
-								$this->db->reconnect();
-								$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner_name']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['ppo_recommendation'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest_date'] ."' , investigating_officer=NULL, status=1,source=2,created_by=0,created_date='".$datenow."'";
-								#echo $sql;
-								$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
+			if ($phase === 0 || $full) {
+				if ($this->carryInsertOnly && $phase === 0) {
+					$array1 = $this->carryInsertRows;
+				} else {
+					$array1 = array();
+					$query = $this->db->query("SELECT * FROM F5T2_ACTED WHERE field_office = '".$field_office."' and transfer_date is NULL and Y_M = '".$Y_M."' AND status = 1");
+					if($query){
+						if($query->num_rows() > 0){
+							$data = $query->result_array();
+							foreach ($data as $key => $value) {
+								array_push($array1, $value);
 							}
 						}
-
 					}
+				}
+				if ($this->carryListOnly && $phase === 0) {
+					$this->carryListed = array_values($array1);
+					return;
+				}
+				foreach($array1 as $key => $value){
+					$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+					if($query_check){
+						if($query_check->num_rows() > 0){
+						}else{
+							$query_check2 = $this->db->query("SELECT docket_no FROM F5T4 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$Y_M."' AND status = 1");
+							if($query_check2){
+								if($query_check2->num_rows() > 0){
+								}else{
+									$datenow = date("Y-m-d H:i:s");
+									$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner_name']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['ppo_recommendation'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest_date'] ."' , investigating_officer=NULL, status=1,source=2,created_by=0,created_date='".$datenow."'";
+									$query_insert = $this->db->query($sql);
+								}
+							}
+						}
+					}
+				}
+				if ($phase === 0 && !$full) {
+					return;
 				}
 			}
 
-
-			//F5 T4 & T3
-			// echo "\n\nTransferring to F5 T3 Started....";
-
-			$query = $this->db->query("SELECT * FROM F5T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
+			if ($this->carryInsertOnly && $phase === 1) {
+				$result = $this->carryInsertRows;
+			} else {
+				$array1 = array();
+				$query = $this->db->query("SELECT * FROM F5T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+				if($query){
+					if($query->num_rows() > 0){
+						$data = $query->result_array();
+						foreach ($data as $key => $value) {
+							array_push($array1, $value);
+						}
 					}
-					
 				}
-			}
-
-			$this->db->reconnect();
-			$array2 = array();
-			$query = $this->db->query("SELECT * FROM F5T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
+				$array2 = array();
+				$query = $this->db->query("SELECT * FROM F5T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+				if($query){
+					if($query->num_rows() > 0){
+						$data = $query->result_array();
+						foreach ($data as $key => $value) {
+							array_push($array2, $value);
+						}
 					}
-					
 				}
+				$result = $this->check_diff_multi($array1, $array2);
 			}
-			$result = $this->check_diff_multi($array1, $array2);
+			if ($this->carryListOnly && $phase === 1) {
+				$this->carryListed = array_values($result);
+				return;
+			}
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
 				if($query_check){
 					if($query_check->num_rows() > 0){
-						// echo "\n".$value['docket_no']." ALREADY EXISTS...";
 					}else{
-						//INSERT
-						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
 					}
 				}
 			}
-			// echo "\n\nTransferring to F5 T3 Done....";
-			//
 		}
 		public function migrate_f5t5_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f5t5_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -3322,12 +3973,16 @@
 			#var_dump($result);
 
 
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f5t5_v2:
 			foreach($result as $key => $value){
 				$officeId = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $this->resolveF5T1OfficeId($value, $fallbackOfficeId));
 				if ($officeId !== '') {
 					$value['field_office_id'] = $officeId;
 				}
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F5T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -3337,7 +3992,6 @@
 						$this->pushF5T5CarryOverToPpis($value, $officeId);
 					}else{
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F5T5 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', received_date = '".$value['received_date']."'";
 
 						if (isset($value['petitioner'])) {
@@ -3359,7 +4013,6 @@
 						$sql .= ", referring_office='".$value['referring_office']."', status=1, source=2, created_by=0";
 
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 						if ($query_insert) {
 							$this->pushF5T5CarryOverToPpis($value, $officeId);
 						}
@@ -3371,6 +4024,15 @@
 			// echo "\n\nTransferring to F5 T5 Done....";
 		}
 		public function migrate_f5t7_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f5t7_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -3378,7 +4040,6 @@
 
 			//F5T7(FEB) = F5T7(JAN) + F5T8(JAN) - F5T11 (JAN)
 			// echo "\n\nTransferring to F5 T7 Started....";
-			$this->db->reconnect();
 			$curr_date = strtotime(date($Y_M."-01"));
 			#echo $curr_date;
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
@@ -3414,7 +4075,6 @@
 
 			#var_dump($array1);
 
-			$this->db->reconnect();
 			$query = $this->db->query("SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and disposed_decision != 'Extension of Probation Period' and Y_M = '".$Y_M."' AND status = 1");
 
 			$array2 = array();
@@ -3430,8 +4090,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f5t7_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F5T7 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -3441,7 +4105,6 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F5T7 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."',case_classification='".$value['case_classification']."', received_date = '".$value['received_date'] ."' , supervising_officer='".$value['supervising_officer']."', probation_start='".$value['probation_start']."', probation_end='".$value['probation_end']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
@@ -3449,7 +4112,6 @@
 						// var_dump($query_insert);
 						// $error = $this->db->error();
 						// echo $error['message'];
-						$this->releaseDb();
 
 
 					}
@@ -3459,12 +4121,20 @@
 			
 		}
 		public function migrate_f5t10_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f5t10_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
 			$datenow = date("Y-m-d H:i:s");
 			//F5T10(FEB) = F5T9(JAN) + F5T10(JAN) - F5T11(JAN)
-			$this->db->reconnect();
 			// echo "\n\nTransferring to F5 T10 Started....";
 
 			$curr_date = strtotime(date($Y_M."-01"));
@@ -3500,7 +4170,6 @@
 			}
 
 
-			$this->db->reconnect();
 			$array2 = array();
 			$sql = "SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
 			$query = $this->db->query($sql);
@@ -3516,8 +4185,12 @@
 			}
 			$result = $this->check_diff_multi($array1, $array2);
 			
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f5t10_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F5T10 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -3527,11 +4200,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F5T10 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
 						#echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -3542,12 +4213,20 @@
 			
 		}
 		public function migrate_f5t12_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f5t12_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
 			$datenow = date("Y-m-d H:i:s");
 			//F5 T12 & T13
-			$this->db->reconnect();
 			// echo "\n\nTransferring to F5 T12 Started....";
 
 			$curr_date = strtotime(date($Y_M."-01"));
@@ -3585,7 +4264,6 @@
 			}
 			#var_dump($array1);
 
-			$this->db->reconnect();
 			$array2 = array();
 			$sql = "SELECT * FROM F5T13_TERM WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
 			#echo $sql;
@@ -3604,8 +4282,12 @@
 			
 			#var_dump($array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f5t12_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F5T12 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -3615,11 +4297,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F5T12 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' ,case_classification = '".$value['case_classification'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
 						#echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -3631,656 +4311,38 @@
 		}
 		
 		public function migrate_f5t1($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-			
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-
-			echo "\nTransferring to F5 T1 Started....";
-			//F5 T2 (INSERT TO T1)
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner`,received_date as `date_rcv`,investigating_officer_name as `investigating_officer`,field_office,field_office_id FROM F5T2_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$this->db->reconnect();
-			$query = $this->db->query("SELECT docket_no,petitioner,date_rcv,investigating_officer,field_office,field_office_id FROM F5T1 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			// var_dump($array1);
-			// exit();
-			$this->db->reconnect();
-			//F5 T2 (INSERT TO T1)
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$this->db->reconnect();
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_NOTACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-
-			$result = $this->check_diff_multi($array1, $array2);
-			
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			#var_dump($result);
-
-			$this->openManualSection('Form 5 Table 1', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$officeId = $this->manualPpisOfficeId($value);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-						$this->noteManualPpis($this->pushF5T1CarryOverToPpis($value, $officeId));
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-
-						$this->db->reconnect();
-						// $sql = "INSERT INTO F5T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner']."',docket_no='".$value['docket_no']."', date_rcv = '".$value['date_rcv'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// #echo $sql;
-						// $query_insert = $this->db->query($sql);
-						
-						$sql = "INSERT INTO F5T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', date_rcv = '".$value['date_rcv']."'";
-
-						$optionalFields = [
-						    'petitioner',
-						    'investigating_officer'
-						];
-
-						foreach ($optionalFields as $field) {
-						    if (isset($value[$field])) {
-						        $sql .= ", $field = '".$value[$field]."'";
-						    }
-						}
-
-						if (isset($value['field_office_id']) && $value['field_office_id'] !== '') {
-						    $sql .= ", field_office_id = '".$value['field_office_id']."'";
-						}
-
-						$sql .= ", status = 1, source = 2, created_by = 0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-						if ($query_insert) {
-							$this->noteManualPpis($this->pushF5T1CarryOverToPpis($value, $officeId));
-						}
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T1 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
+			return $this->runManualChunk('F5', 0, $payload);
 		}
 		public function migrate_f5t3($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-			
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			//F5 T2 ACTED to T3
-
-			echo "\n\nTransferring from F5 T2 Acted to F5 T3 Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-			
-			$query = $this->db->query("SELECT * FROM F5T2_ACTED WHERE field_office = '".$field_office."' and transfer_date is NULL and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-			$this->openManualSection('Form 5 Table 3', $array1, 1, 2);
-			foreach($array1 as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-
-
-						$this->db->reconnect();
-						$query_check2 = $this->db->query("SELECT docket_no FROM F5T4 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$Y_M."' AND status = 1");
-
-						
-						if($query_check2){
-							if($query_check2->num_rows() > 0){
-								echo "\n".$value['docket_no']." ALREADY EXISTS...";
-							}else{
-
-
-								//INSERT
-								$datenow = date("Y-m-d H:i:s");
-								echo "\nINSERTING ".$value['docket_no']."...";
-								$this->db->reconnect();
-								$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner_name']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['ppo_recommendation'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest_date'] ."' , investigating_officer=NULL, status=1,source=2,created_by=0,created_date='".$datenow."'";
-								#echo $sql;
-								$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-							}
-						}
-
-					}
-				}
-			}
-
-
-			//F5 T4 & T3
-			echo "\n\nTransferring to F5 T3 Started....";
-
-			$query = $this->db->query("SELECT * FROM F5T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$this->db->reconnect();
-			$array2 = array();
-			$query = $this->db->query("SELECT * FROM F5T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$result = $this->check_diff_multi($array1, $array2);
-			$this->openManualSection('Form 5 Table 3', $result, 2, 2);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T3 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-			//
+			return $this->runManualChunk('F5', 1, $payload);
 		}
 		public function migrate_f5t5($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-			
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-				//F5 T5 & T6
-			echo "\n\nTransferring to F5 T5 Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T5 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T6_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array1);
-
-
-
-
-			$query = $this->db->query("SELECT docket_no,petitioner FROM F5T6_CMPLTD WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-
-
-			$this->openManualSection('Form 5 Table 5', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$officeId = $this->manualPpisOfficeId($value);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-						$this->noteManualPpis($this->pushF5T5CarryOverToPpis($value, $officeId));
-					}else{
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T5 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', received_date = '".$value['received_date']."'";
-
-						if (isset($value['petitioner'])) {
-						    $sql .= ", petitioner = '".$value['petitioner']."'";
-						}
-
-						if (isset($value['investigating_officer'])) {
-						    $sql .= ", investigating_officer='".$value['investigating_officer']."'";
-						}
-
-						if (isset($value['reasons'])) {
-						    $sql .= ", reasons='".$value['reasons']."'";
-						}
-
-						if (isset($value['field_office_id']) && $value['field_office_id'] !== '') {
-						    $sql .= ", field_office_id='".$value['field_office_id']."'";
-						}
-
-						$sql .= ", referring_office='".$value['referring_office']."', status=1, source=2, created_by=0";
-
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-						if ($query_insert) {
-							$this->noteManualPpis($this->pushF5T5CarryOverToPpis($value, $officeId));
-						}
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T5 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
+			return $this->runManualChunk('F5', 2, $payload);
 		}
 		public function migrate_f5t7($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-			
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-
-			//F5T7(FEB) = F5T7(JAN) + F5T8(JAN) - F5T11 (JAN)
-			echo "\n\nTransferring to F5 T7 Started....";
-			$this->db->reconnect();
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F5T7 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F5T8 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array1);
-
-			$this->db->reconnect();
-			$query = $this->db->query("SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and disposed_decision != 'Extension of Probation Period' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 5 Table 7', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T7 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T7 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."',case_classification='".$value['case_classification']."', received_date = '".$value['received_date'] ."' , supervising_officer='".$value['supervising_officer']."', probation_start='".$value['probation_start']."', probation_end='".$value['probation_end']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						// echo $query_insert;
-						// var_dump($query_insert);
-						// $error = $this->db->error();
-						// echo $error['message'];
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T7 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-			
+			return $this->runManualChunk('F5', 3, $payload);
 		}
 		public function migrate_f5t10($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-			
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			//F5T10(FEB) = F5T9(JAN) + F5T10(JAN) - F5T11(JAN)
-			$this->db->reconnect();
-			echo "\n\nTransferring to F5 T10 Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-			$sql = "SELECT * FROM F5T10 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date`  FROM F5T9 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$this->db->reconnect();
-			$array2 = array();
-			$sql = "SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			$query = $this->db->query($sql);
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$result = $this->check_diff_multi($array1, $array2);
-			
-			$this->openManualSection('Form 5 Table 10', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T10 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T10 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T10 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-			//
-			
+			return $this->runManualChunk('F5', 4, $payload);
 		}
 		public function migrate_f5t12($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-			
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			//F5 T12 & T13
-			$this->db->reconnect();
-			echo "\n\nTransferring to F5 T12 Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-			$sql = "SELECT * FROM F5T12 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$sql = "SELECT * FROM F5T13_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-			#var_dump($array1);
-
-			$this->db->reconnect();
-			$array2 = array();
-			$sql = "SELECT * FROM F5T13_TERM WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$result = $this->check_diff_multi($array1, $array2);
-			
-			#var_dump($array2);
-			#var_dump($result);
-			$this->openManualSection('Form 5 Table 12', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T12 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T12 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' ,case_classification = '".$value['case_classification'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T12 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-			//
-			
+			return $this->runManualChunk('F5', 5, $payload);
 		}
-		
+
 		public function migrate_trigger_f21($payload){
 			return $this->runCarryOver('F21', $payload);
 		}
 
 		public function migrate_f21t1_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t1_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4342,8 +4404,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t1_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -4353,11 +4419,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', date_rcv = '".$value['date_rcv'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -4367,6 +4431,15 @@
 
 		}
 		public function migrate_f21t3_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t3_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4423,8 +4496,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t3_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
 
 				
@@ -4434,7 +4511,6 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						// $sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."',psir_date = '".$value['psir_date']."'";
@@ -4458,7 +4534,6 @@
 						$sql .= ", status = 1, source = 2, created_by = 0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -4468,6 +4543,15 @@
 
 		}
 		public function migrate_f21t5_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t5_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4522,8 +4606,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t5_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -4533,12 +4621,10 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T5 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', referring_office = '".$value['referring_office'] ."' ,received_date = '".$value['received_date'] ."' ,reasons = '".$value['reasons'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 						// echo $query_insert;
-						$this->releaseDb();
 
 
 					}
@@ -4548,6 +4634,15 @@
 
 		}
 		public function migrate_f21t7_pardon_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t7_pardon_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4616,8 +4711,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			// var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t7_pardon_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
 
 				
@@ -4627,11 +4726,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T7_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -4641,6 +4738,15 @@
 			
 		}
 		public function migrate_f21t7_parol_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t7_parol_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4706,8 +4812,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t7_parol_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -4717,11 +4827,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T7_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -4731,6 +4839,15 @@
 
 		}
 		public function migrate_f21t10_pardon_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t10_pardon_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4783,8 +4900,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t10_pardon_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -4794,11 +4915,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T10_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -4808,6 +4927,15 @@
 
 		}
 		public function migrate_f21t10_parol_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t10_parol_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4857,8 +4985,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t10_parol_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -4868,11 +5000,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T10_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -4883,6 +5013,15 @@
 			
 		}
 		public function migrate_f21t12_pardon_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t12_pardon_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4924,8 +5063,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t12_pardon_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -4935,11 +5078,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T12_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -4949,6 +5090,15 @@
 
 		}
 		public function migrate_f21t12_parol_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t12_parol_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -4990,8 +5140,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t12_parol_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -5001,11 +5155,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T12_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 					}
 				}
@@ -5014,6 +5166,15 @@
 
 		}
 		public function migrate_f21t14_pardon_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t14_pardon_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -5068,8 +5229,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t14_pardon_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$query_check = $this->db->query("SELECT docket_no FROM F21T14_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
 
 				
@@ -5079,11 +5244,9 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						$sql = "INSERT INTO F21T14_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
 
 
 					}
@@ -5093,6 +5256,15 @@
 
 		}
 		public function migrate_f21t14_parol_v2($payload){
+			if ($this->carryInsertOnly) {
+				$field_office = $payload->field_office;
+				$Y_M = $payload->Y_M;
+				$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+				$curr_date = strtotime(date($Y_M."-01"));
+				$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
+				$result = $this->carryInsertRows;
+				goto carry_insert_migrate_f21t14_parol_v2;
+			}
 
 			$field_office = $payload->field_office;
 			$Y_M = $payload->Y_M;
@@ -5155,8 +5327,12 @@
 			#var_dump($array2);
 			$result = $this->check_diff_multi($array1, $array2);
 			#var_dump($result);
+			if ($this->carryListOnly) {
+				$this->carryListed = array_values($result);
+				return;
+			}
+			carry_insert_migrate_f21t14_parol_v2:
 			foreach($result as $key => $value){
-				$this->db->reconnect();
 				$sql = "SELECT docket_no FROM F21T14_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'";
 				#echo "\n".$sql;
 				$query_check = $this->db->query($sql);
@@ -5170,7 +5346,6 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
 						// $sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', ". (isset($value['reasons']) ? "reasons='".$value['reasons']."" : "")."', status=1,source=2,created_by=0";
 
 						$sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."'";
@@ -5184,7 +5359,6 @@
 						$query_insert = $this->db->query($sql);
 						// echo $query_insert;
 						// var_dump($query_insert);
-						$this->releaseDb();
 
 
 					}
@@ -5197,2443 +5371,44 @@
 
 
 		public function migrate_f21t1($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-
-			//F21 T1-T2 -> T1
-			echo "\n\nTransferring to F21 T1 Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T1 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT *, petitioner_name as `petitioner`, received_date as `date_rcv`, investigating_officer_name as `investigating_officer`  FROM F21T2_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array1);
-
-
-			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 1', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', date_rcv = '".$value['date_rcv'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T1 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 0, $payload);
 		}
 		public function migrate_f21t3($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			//F21 T3 & T4-> T3
-			echo "\n\nTransferring to F21 T3 Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT * FROM F21T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 3', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						// $sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."',psir_date = '".$value['psir_date']."'";
-
-						if (isset($value['petitioner'])) {
-						    $sql .= ", petitioner = '".$value['petitioner']."'";
-						}
-
-						if (isset($value['psir_rec'])) {
-						    $sql .= ", psir_rec = '".$value['psir_rec']."'";
-						}
-
-						if (isset($value['manifest'])) {
-						    $sql .= ", manifest = '".$value['manifest']."'";
-						}
-
-						if (isset($value['investigating_officer'])) {
-						    $sql .= ", investigating_officer = '".$value['investigating_officer']."'";
-						}
-
-						$sql .= ", status = 1, source = 2, created_by = 0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T3 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 1, $payload);
 		}
 		public function migrate_f21t5($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			echo "\n\nTransferring to F21 T5 Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T5 WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T6_RCV WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT * FROM F21T6_CMPLTD WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 5', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						echo "\nINSERTING " . $value['docket_no'] . "...";
-						$this->db->reconnect();
-
-						// Insert data into 'F21T5' table
-						$data1 = array(
-						    'field_office' => $this->db->escape_str($field_office),
-						    'Y_M' => $this->db->escape_str($date_transfer),
-						    'docket_no' => $this->db->escape_str($value['docket_no']),
-						    'petitioner' => $this->db->escape_str($value['petitioner']),
-						    'referring_office' => $this->db->escape_str($value['referring_office']),
-						    'received_date' => $this->db->escape_str($value['received_date']),
-						    'reasons' => $this->db->escape_str($value['reasons']),
-						    'investigating_officer' => $this->db->escape_str($value['investigating_officer']),
-						    'status' => 1,
-						    'source' => 2,
-						    'created_by' => 0
-						);
-
-						$this->db->insert('F21T5', $data1);
-
-						
-						$this->releaseDb();
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T5 Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 2, $payload);
 		}
 		public function migrate_f21t7_pardon($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");			
-			echo "\n\nTransferring to F21 T7 Pardon Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T7_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T8_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			//$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			// var_dump($result);
-			$this->openManualSection('Form 21 Table 7 Pardon', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T7_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T7 PARDON Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-			
+			return $this->runManualChunk('F21', 3, $payload);
 		}
 		public function migrate_f21t7_parol($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			echo "\n\nTransferring to F21 T7 PAROL Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T7_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T8_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			//$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 7 Parole', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T7_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T7 PAROL Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 4, $payload);
 		}
 		public function migrate_f21t10_pardon($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			echo "\n\nTransferring to F21 T10 PARDON Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T10_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 10 Pardon', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T10_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T10 PARDON Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 5, $payload);
 		}
 		public function migrate_f21t10_parol($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			echo "\n\nTransferring to F21 T10 PAROL Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T10_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 10 Parole', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T10_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T10 PAROL Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
-			
+			return $this->runManualChunk('F21', 6, $payload);
 		}
 		public function migrate_f21t12_pardon($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			echo "\n\nTransferring to F21 T12 PARDON Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T12_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 12 Pardon', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T12_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T12 PARDON Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 7, $payload);
 		}
 		public function migrate_f21t12_parol($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			echo "\n\nTransferring to F21 T12 PAROL Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T12_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 12 Parole', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T12_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T12 PAROL Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 8, $payload);
 		}
 		public function migrate_f21t14_pardon($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			echo "\n\nTransferring to F21 T14 PARDON Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$query = $this->db->query("SELECT * FROM F21T14_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T15_RCV_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			#$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T15_TERM_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 14 Pardon', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T14_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T14_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T14 PARDON Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 9, $payload);
 		}
 		public function migrate_f21t14_parol($payload){
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-			
-			echo "\n\nTransferring to F21 T14 PAROL Started....";
-
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			$sql = "SELECT * FROM F21T14_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'";
-			#echo "\n".$sql;
-			$query = $this->db->query($sql);
-
-			$array1 = array();
-			if($query){
-				#echo $query->num_rows();
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$sql = "SELECT * FROM F21T15_RCV_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'";
-			#echo "\n".$sql;
-			$query = $this->db->query($sql);
-
-			#$array1 = array();
-			if($query){
-				#echo $query->num_rows();
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$sql = "SELECT * FROM F21T15_TERM_PAROL WHERE field_office = '".$field_office."' and  status = '1' and Y_M = '".$Y_M."'";
-			#echo "\n".$sql;
-			$query = $this->db->query($sql);
-
-			$array2 = array();
-			if($query){
-				#echo $query->num_rows();
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 14 Parole', $result, 1, 1);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$sql = "SELECT docket_no FROM F21T14_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'";
-				#echo "\n".$sql;
-				$query_check = $this->db->query($sql);
-
-				
-				if($query_check){
-					#echo $query_check->num_rows();
-
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						// $sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', ". (isset($value['reasons']) ? "reasons='".$value['reasons']."" : "")."', status=1,source=2,created_by=0";
-						$sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."'";
-
-						if (isset($value['reasons'])) {
-						    $sql .= ", reasons = '".$value['reasons']."'";
-						}
-
-						$sql .= ", status = 1, source = 2, created_by = 0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						// echo $query_insert;
-						// var_dump($query_insert);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T14 PAROL Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+			return $this->runManualChunk('F21', 10, $payload);
 		}
-		public function migrate_offline()
-		{
-			if (!$this->prepareManualCarryOver()) {
-				return;
-			}
-			$field_office = $_GET['field'];
-			$Y_M = $_GET['date'];
-			$datenow = date("Y-m-d H:i:s");
-
-			// echo "\nTransferring to F5 T1 Started....";
-			//F5 T2 (INSERT TO T1)
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner`,received_date as `date_rcv`,investigating_officer_name as `investigating_officer`,field_office,field_office_id FROM F5T2_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$this->db->reconnect();
-			$query = $this->db->query("SELECT docket_no,petitioner,date_rcv,investigating_officer,field_office,field_office_id FROM F5T1 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			// var_dump($array1);
-			// exit();
-			$this->db->reconnect();
-			//F5 T2 (INSERT TO T1)
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$this->db->reconnect();
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_NOTACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-
-			$result = $this->check_diff_multi($array1, $array2);
-			
-			$curr_date = strtotime(date($Y_M."-01"));
-			#echo $curr_date;
-			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
-			echo "\nTransferring to date: ".$date_transfer."\n";
-
-			#var_dump($result);
-
-			$this->openManualSection('Form 5 Table 1', $result, 1, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$officeId = $this->manualPpisOfficeId($value);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-						$this->noteManualPpis($this->pushF5T1CarryOverToPpis($value, $officeId));
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-
-						$this->db->reconnect();
-						// $sql = "INSERT INTO F5T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner']."',docket_no='".$value['docket_no']."', date_rcv = '".$value['date_rcv'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// #echo $sql;
-						// $query_insert = $this->db->query($sql);
-						
-						$sql = "INSERT INTO F5T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', date_rcv = '".$value['date_rcv']."'";
-
-						$optionalFields = [
-						    'petitioner',
-						    'investigating_officer'
-						];
-
-						foreach ($optionalFields as $field) {
-						    if (isset($value[$field])) {
-						        $sql .= ", $field = '".$value[$field]."'";
-						    }
-						}
-
-						if (isset($value['field_office_id']) && $value['field_office_id'] !== '') {
-						    $sql .= ", field_office_id = '".$value['field_office_id']."'";
-						}
-
-						$sql .= ", status = 1, source = 2, created_by = 0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-						if ($query_insert) {
-							$this->noteManualPpis($this->pushF5T1CarryOverToPpis($value, $officeId));
-						}
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T1 Done....";
-
-
-			//F5 T2 ACTED to T3
-			echo "\n\nTransferring from F5 T2 Acted to F5 T3 Started....";
-
-			$query = $this->db->query("SELECT * FROM F5T2_ACTED WHERE field_office = '".$field_office."' and transfer_date is NULL and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-			$this->openManualSection('Form 5 Table 3', $array1, 2, 18);
-			foreach($array1 as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-
-
-						$this->db->reconnect();
-						$query_check2 = $this->db->query("SELECT docket_no FROM F5T4 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$Y_M."' AND status = 1");
-
-						
-						if($query_check2){
-							if($query_check2->num_rows() > 0){
-								echo "\n".$value['docket_no']." ALREADY EXISTS...";
-							}else{
-
-
-								//INSERT
-								$datenow = date("Y-m-d H:i:s");
-								echo "\nINSERTING ".$value['docket_no']."...";
-								$this->db->reconnect();
-								$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner_name']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['ppo_recommendation'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest_date'] ."' , investigating_officer=NULL, status=1,source=2,created_by=0,created_date='".$datenow."'";
-								#echo $sql;
-								$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-							}
-						}
-
-					}
-				}
-			}
-
-
-			//F5 T4 & T3
-			echo "\n\nTransferring to F5 T3 Started....";
-
-			$query = $this->db->query("SELECT * FROM F5T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$this->db->reconnect();
-			$array2 = array();
-			$query = $this->db->query("SELECT * FROM F5T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$result = $this->check_diff_multi($array1, $array2);
-			$this->openManualSection('Form 5 Table 3', $result, 3, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T3 Done....";
-			//
-
-
-			//F5 T5 & T6
-			echo "\n\nTransferring to F5 T5 Started....";
-
-			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T5 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T6_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array1);
-
-
-
-
-			$query = $this->db->query("SELECT docket_no,petitioner FROM F5T6_CMPLTD WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-
-
-			$this->openManualSection('Form 5 Table 5', $result, 4, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$officeId = $this->manualPpisOfficeId($value);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-						$this->noteManualPpis($this->pushF5T5CarryOverToPpis($value, $officeId));
-					}else{
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T5 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', received_date = '".$value['received_date']."'";
-
-						if (isset($value['petitioner'])) {
-						    $sql .= ", petitioner = '".$value['petitioner']."'";
-						}
-
-						if (isset($value['investigating_officer'])) {
-						    $sql .= ", investigating_officer='".$value['investigating_officer']."'";
-						}
-
-						if (isset($value['reasons'])) {
-						    $sql .= ", reasons='".$value['reasons']."'";
-						}
-
-						if (isset($value['field_office_id']) && $value['field_office_id'] !== '') {
-						    $sql .= ", field_office_id='".$value['field_office_id']."'";
-						}
-
-						$sql .= ", referring_office='".$value['referring_office']."', status=1, source=2, created_by=0";
-
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-						if ($query_insert) {
-							$this->noteManualPpis($this->pushF5T5CarryOverToPpis($value, $officeId));
-						}
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T5 Done....";
-
-
-			//F5T7(FEB) = F5T7(JAN) + F5T8(JAN) - F5T11 (JAN)
-			echo "\n\nTransferring to F5 T7 Started....";
-
-			$query = $this->db->query("SELECT * FROM F5T7 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F5T8 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array1);
-
-
-			$query = $this->db->query("SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and disposed_decision != 'Extension of Probation Period' and Y_M = '".$Y_M."' AND status = 1");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 5 Table 7', $result, 5, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T7 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T7 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."',case_classification='".$value['case_classification']."', received_date = '".$value['received_date'] ."' , supervising_officer='".$value['supervising_officer']."', probation_start='".$value['probation_start']."', probation_end='".$value['probation_end']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T7 Done....";
-
-
-
-			//F5T10(FEB) = F5T9(JAN) + F5T10(JAN) - F5T11(JAN)
-			$this->db->reconnect();
-			echo "\n\nTransferring to F5 T10 Started....";
-			$sql = "SELECT * FROM F5T10 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date`  FROM F5T9 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$this->db->reconnect();
-			$array2 = array();
-			$sql = "SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			$query = $this->db->query($sql);
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$result = $this->check_diff_multi($array1, $array2);
-			
-			$this->openManualSection('Form 5 Table 10', $result, 6, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T10 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T10 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T10 Done....";
-			//
-
-
-			//F5 T9 ACTED to F5 T10
-			/*$this->db->reconnect();
-			echo "\n\nTransferring to F5 T10 Started....";
-			echo "\n\n".$field_office;
-			$sql = "SELECT * FROM F5T9 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."'";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-			var_dump($array1);
-			foreach($array1 as $key => $value){
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T10 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						$this->db->reconnect();
-						$query_check2 = $this->db->query("SELECT docket_no FROM F5T11 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$Y_M."'");
-						if($query_check2){
-							if($query_check2->num_rows() > 0){
-								echo "\n".$value['docket_no']." ALREADY EXISTS...";
-							}else{
-								$datenow=date("Y-m-d H:i:s");
-								echo "\nINSERTING ".$value['docket_no']."...";
-								$this->db->reconnect();
-								$sql = "INSERT INTO F5T10 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', submitted_decision = '".$value['disposed_decision'] ."' ,submitted_date = '".$value['disposed_date'] ."' ,supervising_officer = NULL, status=1,source=2,created_by=0,created_date='".$datenow."'";
-								#echo $sql;
-								$query_insert = $this->db->query($sql);
-							}
-						}
-						
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T10 Done....";
-			*/
-
-
-			//F5 T12 & T13
-			$this->db->reconnect();
-			echo "\n\nTransferring to F5 T12 Started....";
-			$sql = "SELECT * FROM F5T12 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$sql = "SELECT * FROM F5T13_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-			#var_dump($array1);
-
-			$this->db->reconnect();
-			$array2 = array();
-			$sql = "SELECT * FROM F5T13_TERM WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
-			#echo $sql;
-			$query = $this->db->query($sql);
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$result = $this->check_diff_multi($array1, $array2);
-			
-			#var_dump($array2);
-			#var_dump($result);
-			$this->openManualSection('Form 5 Table 12', $result, 7, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F5T12 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F5T12 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' ,case_classification = '".$value['case_classification'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
-						#echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F5 T10 Done....";
-			//
-
-			
-
-			//@F21
-
-
-			//F21 T1-T2 -> T1
-			echo "\n\nTransferring to F21 T1 Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T1 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT *, petitioner_name as `petitioner`, received_date as `date_rcv`, investigating_officer_name as `investigating_officer`  FROM F21T2_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array1);
-
-
-			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 1', $result, 8, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', date_rcv = '".$value['date_rcv'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T1 Done....";
-
-
-
-
-
-			//F21 T3 & T4-> T3
-			echo "\n\nTransferring to F21 T3 Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT * FROM F21T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 3', $result, 9, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						// $sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."',psir_date = '".$value['psir_date']."'";
-
-						if (isset($value['petitioner'])) {
-						    $sql .= ", petitioner = '".$value['petitioner']."'";
-						}
-
-						if (isset($value['psir_rec'])) {
-						    $sql .= ", psir_rec = '".$value['psir_rec']."'";
-						}
-
-						if (isset($value['manifest'])) {
-						    $sql .= ", manifest = '".$value['manifest']."'";
-						}
-
-						if (isset($value['investigating_officer'])) {
-						    $sql .= ", investigating_officer = '".$value['investigating_officer']."'";
-						}
-
-						$sql .= ", status = 1, source = 2, created_by = 0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T3 Done....";
-
-
-
-			echo "\n\nTransferring to F21 T5 Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T5 WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T6_RCV WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT * FROM F21T6_CMPLTD WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 5', $result, 10, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T5 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', referring_office = '".$value['referring_office'] ."' ,received_date = '".$value['received_date'] ."' ,reasons = '".$value['reasons'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						// echo $query_insert;
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T5 Done....";
-
-			
-
-
-			echo "\n\nTransferring to F21 T7 Pardon Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T7_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T8_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-
-			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			//$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-
-
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			// var_dump($result);
-			$this->openManualSection('Form 21 Table 7 Pardon', $result, 11, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T7_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T7 PARDON Done....";
-
-			echo "\n\nTransferring to F21 T7 PAROL Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T7_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T8_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			//$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 7 Parole', $result, 12, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T7_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T7 PAROL Done....";
-
-
-			echo "\n\nTransferring to F21 T10 PAROL Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T10_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 10 Parole', $result, 13, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T10_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T10 PAROL Done....";
-
-			echo "\n\nTransferring to F21 T10 PARDON Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T10_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 10 Pardon', $result, 14, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T10_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T10 PARDON Done....";
-
-
-			echo "\n\nTransferring to F21 T12 PAROL Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T12_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 12 Parole', $result, 15, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T12_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T12 PAROL Done....";
-
-
-			echo "\n\nTransferring to F21 T12 PARDON Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T12_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 12 Pardon', $result, 16, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T12_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T12 PARDON Done....";
-
-
-			echo "\n\nTransferring to F21 T14 PAROL Started....";
-
-			$sql = "SELECT * FROM F21T14_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'";
-			#echo "\n".$sql;
-			$query = $this->db->query($sql);
-
-			$array1 = array();
-			if($query){
-				#echo $query->num_rows();
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$sql = "SELECT * FROM F21T15_RCV_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'";
-			#echo "\n".$sql;
-			$query = $this->db->query($sql);
-
-			#$array1 = array();
-			if($query){
-				#echo $query->num_rows();
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$sql = "SELECT * FROM F21T15_TERM_PAROL WHERE field_office = '".$field_office."' and  status = '1' and Y_M = '".$Y_M."'";
-			#echo "\n".$sql;
-			$query = $this->db->query($sql);
-
-			$array2 = array();
-			if($query){
-				#echo $query->num_rows();
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 14 Parole', $result, 17, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$sql = "SELECT docket_no FROM F21T14_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'";
-				#echo "\n".$sql;
-				$query_check = $this->db->query($sql);
-
-				
-				if($query_check){
-					#echo $query_check->num_rows();
-
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						// $sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', ". (isset($value['reasons']) ? "reasons='".$value['reasons']."" : "")."', status=1,source=2,created_by=0";
-
-						$sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."'";
-
-						if (isset($value['reasons'])) {
-						    $sql .= ", reasons = '".$value['reasons']."'";
-						}
-
-						$sql .= ", status = 1, source = 2, created_by = 0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T14 PAROL Done....";
-
-			echo "\n\nTransferring to F21 T14 PARDON Started....";
-
-			$query = $this->db->query("SELECT * FROM F21T14_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-			$query = $this->db->query("SELECT * FROM F21T15_RCV_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			#$array1 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array1, $value);
-					}
-					
-				}
-			}
-
-
-			$query = $this->db->query("SELECT * FROM F21T15_TERM_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
-
-			$array2 = array();
-			if($query){
-				if($query->num_rows() > 0){
-					$data = $query->result_array();
-					foreach ($data as $key => $value) {
-						array_push($array2, $value);
-					}
-					
-				}
-			}
-			#var_dump($array2);
-			$result = $this->check_diff_multi($array1, $array2);
-			#var_dump($result);
-			$this->openManualSection('Form 21 Table 14 Pardon', $result, 18, 18);
-			foreach($result as $key => $value){
-				$this->reportManualCarryOver($this->manualLabel, ++$this->manualDone, $this->manualTotal, $this->manualTable, $this->manualTables);
-				$this->db->reconnect();
-				$query_check = $this->db->query("SELECT docket_no FROM F21T14_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
-
-				
-				if($query_check){
-					if($query_check->num_rows() > 0){
-						echo "\n".$value['docket_no']." ALREADY EXISTS...";
-					}else{
-						//INSERT
-						echo "\nINSERTING ".$value['docket_no']."...";
-						$this->db->reconnect();
-						$sql = "INSERT INTO F21T14_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
-						// echo $sql;
-						$query_insert = $this->db->query($sql);
-						$this->releaseDb();
-
-
-					}
-				}
-			}
-			echo "\n\nTransferring to F21 T14 PARDON Done....";
-			$this->finishManualCarryOver('Carry over finished.');
-
+		public function migrate_offline($payload){
+			if (!is_object($payload)) {
+				$payload = new stdClass();
+			}
+			$form = (isset($payload->form) && $payload->form === 'F21') ? 'F21' : 'F5';
+			return $this->runCarryOver($form, $payload);
 		}
 
 		public function migrate_offline_checker()
@@ -7733,8 +5508,8 @@
 					}
 
 		protected function prepareManualCarryOver(){
-			@set_time_limit(0);
-			@ini_set('max_execution_time', '0');
+			@set_time_limit(25);
+			@ini_set('max_execution_time', '25');
 			@ini_set('zlib.output_compression', '0');
 			if (function_exists('apache_setenv')) {
 				@apache_setenv('no-gzip', '1');
