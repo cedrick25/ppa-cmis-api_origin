@@ -428,4 +428,72 @@ class Carry_over_state {
 		$gate['queued'] = self::removeId(isset($gate['queued']) ? $gate['queued'] : array(), $runId);
 		return $gate;
 	}
+
+	public static function ready($gate, $run, $runId, $now) {
+		if (!is_array($run) || (isset($run['status']) && ($run['status'] === 'finished' || $run['status'] === 'cancelled'))) {
+			return false;
+		}
+		$running = (isset($gate['running']) && is_array($gate['running'])) ? $gate['running'] : array();
+		$queued = (isset($gate['queued']) && is_array($gate['queued'])) ? $gate['queued'] : array();
+		if (self::indexOf($running, $runId) !== null) {
+			$activeUntil = 0;
+			if (isset($run['active']['expires_at'])) {
+				$activeUntil = (int) $run['active']['expires_at'];
+			}
+			return $activeUntil <= (int) $now;
+		}
+		if (count($running) >= self::$globalCap) {
+			return false;
+		}
+		$head = count($queued) ? $queued[0]['id'] : null;
+		return $head === $runId;
+	}
+
+	public static function lineUp($gate, $runs, $runId, $run, $now) {
+		if (!isset($gate['running']) || !is_array($gate['running'])) {
+			$gate['running'] = array();
+		}
+		if (!isset($gate['queued']) || !is_array($gate['queued'])) {
+			$gate['queued'] = array();
+		}
+		if (isset($run['status']) && ($run['status'] === 'cancelled' || $run['status'] === 'finished')) {
+			return array('type' => $run['status'], 'gate' => $gate, 'runs' => $runs, 'run' => $run, 'ready' => false, 'position' => 0);
+		}
+		$office = $run['field_office'];
+		if (self::officeHolder($gate, $office, $runId)) {
+			return array('type' => 'busy-office', 'gate' => $gate, 'runs' => $runs, 'run' => $run, 'ready' => false, 'position' => 0);
+		}
+		$runningIndex = self::indexOf($gate['running'], $runId);
+		$queuedIndex = self::indexOf($gate['queued'], $runId);
+		if ($runningIndex === null && $queuedIndex === null) {
+			$job = self::job($runId, $office, $now);
+			if (isset($run['enqueued_at'])) {
+				$job['enqueued_at'] = $run['enqueued_at'];
+			}
+			$gate['queued'][] = $job;
+			$run['status'] = 'queued';
+			$run['active'] = null;
+			$run['touched_at'] = $now;
+		} else if ($queuedIndex !== null) {
+			$gate['queued'][$queuedIndex]['touched'] = $now;
+			$run['status'] = 'queued';
+			$run['active'] = null;
+			$run['touched_at'] = $now;
+		} else {
+			$gate['running'][$runningIndex]['touched'] = $now;
+			$run['touched_at'] = $now;
+			if (!isset($run['status']) || $run['status'] === '' || $run['status'] === 'queued') {
+				$run['status'] = 'running';
+			}
+		}
+		$runs[$runId] = $run;
+		return array(
+			'type' => 'lined',
+			'gate' => $gate,
+			'runs' => $runs,
+			'run' => $run,
+			'ready' => self::ready($gate, $run, $runId, $now),
+			'position' => self::position($gate, $runId),
+		);
+	}
 }

@@ -3062,41 +3062,7 @@
 		}
 
 		private function carryOverStatus($form, $payload, $next, $step, $runId, $only) {
-			$locked = $this->carryOverWithGate(function ($gate) use ($form, $payload, $next, $step, $runId, $only) {
-				$runs = $this->carryOverLoadGateRuns($gate);
-				$now = time();
-				list($gate, $runs) = Carry_over_state::touch($gate, $runs, $runId, $now);
-				$prepared = $this->carryOverPrepareRun($gate, $runs, $form, $payload, $next, $step, $runId, $only, false);
-				if (isset($prepared['error'])) {
-					return array('gate' => $gate, 'saveRuns' => $runs, 'error' => $prepared['error']);
-				}
-				$run = $prepared['run'];
-				if (isset($run['status']) && $run['status'] === 'cancelled') {
-					return array('out' => 'cancelled');
-				}
-				list($doneSteps, $totalSteps, $finished) = Carry_over_state::progress($run, count($this->carryOverPlan($form)));
-				if ($finished) {
-					$run['status'] = 'finished';
-					$gate = Carry_over_state::release($gate, $runId);
-				}
-				$runs[$runId] = $run;
-				return array('gate' => $gate, 'saveRuns' => $runs, 'run' => $run);
-			});
-			if (isset($locked['out']) && $locked['out'] === 'cancelled') {
-				return json_encode(array(
-					'status' => 'CANCELLED',
-					'message' => 'This office left the line. The form is New again.',
-					'finished' => false,
-				));
-			}
-			if (isset($locked['error']) && !isset($locked['run'])) {
-				return $this->carryOverFail($locked['error']);
-			}
-			if (!isset($locked['run'])) {
-				return $this->carryOverFail(isset($locked['error']) ? $locked['error'] : 'Carry over could not continue this run. Tables that already finished were saved.');
-			}
-			$plan = $this->carryOverPlan($form);
-			return json_encode($this->carryOverView($plan, $locked['run'], $locked['gate'], $runId, false));
+			return $this->carryOverLine($form, $payload, $next, $step, $runId, $only, false);
 		}
 
 		private function returnFormApprovalToNew($approvalId, $formTable, $ym, $office, $officeId, $updatedBy) {
@@ -3391,6 +3357,65 @@
 			});
 		}
 
+		private function carryOverEnqueue($form, $payload, $next, $step, $runId, $only) {
+			return $this->carryOverLine($form, $payload, $next, $step, $runId, $only, true);
+		}
+
+		private function carryOverLine($form, $payload, $next, $step, $runId, $only, $create) {
+			$plan = $this->carryOverPlan($form);
+			$locked = $this->carryOverWithGate(function ($gate) use ($form, $payload, $next, $step, $runId, $only, $create, $plan) {
+				$runs = $this->carryOverLoadGateRuns($gate);
+				$now = time();
+				list($gate, $runs) = Carry_over_state::reap($gate, $runs, $now);
+				$prepared = $this->carryOverPrepareRun($gate, $runs, $form, $payload, $next, $step, $runId, $only, $create);
+				if (isset($prepared['error'])) {
+					return array('gate' => $gate, 'saveRuns' => $runs, 'error' => $prepared['error']);
+				}
+				$run = $prepared['run'];
+				if (isset($run['status']) && $run['status'] === 'cancelled') {
+					return array('gate' => $gate, 'saveRuns' => $runs, 'out' => 'cancelled', 'run' => $run, 'ready' => false);
+				}
+				list($ignoredDone, $ignoredTotal, $finished) = Carry_over_state::progress($run, count($plan));
+				if ($finished) {
+					$run['status'] = 'finished';
+					$gate = Carry_over_state::release($gate, $runId);
+					$runs[$runId] = $run;
+					return array('gate' => $gate, 'saveRuns' => $runs, 'out' => 'done', 'run' => $run, 'ready' => false);
+				}
+				$decision = Carry_over_state::lineUp($gate, $runs, $runId, $run, $now);
+				return array(
+					'gate' => $decision['gate'],
+					'saveRuns' => $decision['runs'],
+					'out' => $decision['type'],
+					'run' => $decision['run'],
+					'ready' => $decision['ready'],
+				);
+			});
+			if (isset($locked['error']) && !isset($locked['run'])) {
+				return $this->carryOverFail($locked['error']);
+			}
+			if (!isset($locked['out'])) {
+				return $this->carryOverFail(isset($locked['error']) ? $locked['error'] : 'Carry over could not continue this run. Tables that already finished were saved.');
+			}
+			if ($locked['out'] === 'busy-office') {
+				return $this->carryOverBusy('office', 'A carry over for this field office is already in progress.', $locked['run'], $plan);
+			}
+			if ($locked['out'] === 'cancelled') {
+				return json_encode(array(
+					'status' => 'CANCELLED',
+					'message' => 'This office left the line. The form is New again.',
+					'finished' => false,
+					'ready' => false,
+				));
+			}
+			if ($locked['out'] === 'done' || $locked['out'] === 'finished') {
+				return json_encode($this->carryOverView($plan, $locked['run'], $locked['gate'], $runId, false));
+			}
+			$body = $this->carryOverView($plan, $locked['run'], $locked['gate'], $runId, false);
+			$body['ready'] = !empty($locked['ready']);
+			return json_encode($body);
+		}
+
 		private function carryOverChunk($form, $payload, $next, $step, $runId, $offset, $only) {
 			$plan = $this->carryOverPlan($form);
 			$locked = $this->carryOverWithGate(function ($gate) use ($form, $payload, $next, $step, $runId, $offset, $only, $plan) {
@@ -3558,6 +3583,9 @@
 			}
 			if ($action === 'status') {
 				return $this->carryOverStatus($form, $payload, $next, $step, $runId, $only);
+			}
+			if ($action === 'enqueue') {
+				return $this->carryOverEnqueue($form, $payload, $next, $step, $runId, $only);
 			}
 			@set_time_limit(Carry_over_state::$execLimit);
 			@ini_set('max_execution_time', (string) Carry_over_state::$execLimit);
