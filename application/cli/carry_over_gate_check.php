@@ -219,7 +219,7 @@ check(strpos($js, 'window.__runCmisCarryOver') !== false && strpos($manual, '__r
 check(strpos($js, "action: 'enqueue'") !== false, 'carry-over lines up on the interactive API before a chunk');
 check(strpos($js, '(result.position || 1) === 1') === false && strpos($js, 'result.ready') !== false, 'a queued office posts a chunk only when a worker is free');
 $widget = file_get_contents($front.'/application/views/widgets/widget_filter_migration.php');
-check(strpos($widget, 'multiple="multiple"') !== false && strpos($manual, 'id="manual-rows"') !== false, 'the migration page lines up more than one office');
+check(strpos($widget, 'multiple="multiple"') === false && strpos($widget, 'select2') === false && strpos($manual, '.select2(') === false && strpos($manual, 'id="manual-rows"') !== false && strpos($manual, 'Add Field Office') !== false && strpos($manual, 'id="manual-add-message"') !== false, 'the migration page picks one office and adds further offices from the progress window');
 $enqueue = between($api, 'private function carryOverEnqueue', 'private function carryOverChunk');
 check($enqueue !== '' && strpos($enqueue, '::lineUp') !== false && strpos($enqueue, '::admit') === false && strpos($enqueue, 'carryOverDoUnit') === false, 'enqueue lines an office up and does not run a slice');
 check(strpos($enqueue, "'ready'") !== false, 'enqueue reports whether a worker is free');
