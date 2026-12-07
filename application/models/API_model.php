@@ -3883,10 +3883,12 @@
 			$Y_M = $payload->Y_M;
 			$datenow = date("Y-m-d H:i:s");
 			$fallbackOfficeId = (isset($payload->officeId) && $payload->officeId !== '') ? $payload->officeId : '';
+			$officeSql = $this->db->escape_str((string) $field_office);
+			$monthSql = $this->db->escape_str((string) $Y_M);
 
 			// echo "\nTransferring to F5 T1 Started....";
 			//F5 T2 (INSERT TO T1)
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner`,received_date as `date_rcv`,investigating_officer_name as `investigating_officer`,field_office,field_office_id FROM F5T2_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner`,received_date as `date_rcv`,investigating_officer_name as `investigating_officer`,field_office,field_office_id FROM F5T2_RCV WHERE field_office = '".$officeSql."' and Y_M = '".$monthSql."' AND status = 1");
 
 			$array1 = array();
 			if($query){
@@ -3899,7 +3901,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT docket_no,petitioner,date_rcv,investigating_officer,field_office,field_office_id FROM F5T1 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT docket_no,petitioner,date_rcv,investigating_officer,field_office,field_office_id FROM F5T1 WHERE field_office = '".$officeSql."' and Y_M = '".$monthSql."' AND status = 1");
 
 			if($query){
 				if($query->num_rows() > 0){
@@ -3914,7 +3916,7 @@
 			// var_dump($array1);
 			// exit();
 			//F5 T2 (INSERT TO T1)
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_ACTED WHERE field_office = '".$officeSql."' and Y_M = '".$monthSql."' AND status = 1");
 
 			$array2 = array();
 			if($query){
@@ -3926,7 +3928,7 @@
 					
 				}
 			}
-			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_NOTACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT docket_no,petitioner_name as `petitioner` FROM F5T2_NOTACTED WHERE field_office = '".$officeSql."' and Y_M = '".$monthSql."' AND status = 1");
 
 			if($query){
 				if($query->num_rows() > 0){
@@ -3958,7 +3960,7 @@
 				if ($officeId !== '') {
 					$value['field_office_id'] = $officeId;
 				}
-				$query_check = $this->db->query("SELECT docket_no FROM F5T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F5T1 WHERE field_office = '".$this->db->escape_str((string) $field_office)."' and docket_no ='".$this->db->escape_str((string) $value['docket_no'])."' and Y_M = '".$this->db->escape_str((string) $date_transfer)."'");
 
 				if($query_check){
 					if($query_check->num_rows() > 0){
@@ -3972,7 +3974,7 @@
 						// #echo $sql;
 						// $query_insert = $this->db->query($sql);
 						
-						$sql = "INSERT INTO F5T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', date_rcv = '".$value['date_rcv']."'";
+						$sql = "INSERT INTO F5T1 SET field_office = '".$this->db->escape_str((string) $field_office)."', Y_M = '".$this->db->escape_str((string) $date_transfer)."', docket_no='".$this->db->escape_str((string) $value['docket_no'])."', date_rcv = '".$this->db->escape_str((string) $value['date_rcv'])."'";
 
 						$optionalFields = [
 						    'petitioner',
@@ -3982,7 +3984,7 @@
 
 						foreach ($optionalFields as $field) {
 						    if (isset($value[$field]) && $value[$field] !== '') {
-						        $sql .= ", $field = '".$value[$field]."'";
+						        $sql .= ", $field = '".$this->db->escape_str((string) $value[$field])."'";
 						    }
 						}
 
