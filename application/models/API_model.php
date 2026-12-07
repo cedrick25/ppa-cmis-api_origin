@@ -3868,6 +3868,10 @@
 			return $result['ok'];
 		}
 
+		private function carrySql($value) {
+			return $this->db->escape_str((string) $value);
+		}
+
 		public function migrate_f5t1_v2($payload){
 			if ($this->carryInsertOnly) {
 				$field_office = $payload->field_office;
@@ -4014,7 +4018,7 @@
 					$array1 = $this->carryInsertRows;
 				} else {
 					$array1 = array();
-					$query = $this->db->query("SELECT * FROM F5T2_ACTED WHERE field_office = '".$field_office."' and transfer_date is NULL and Y_M = '".$Y_M."' AND status = 1");
+					$query = $this->db->query("SELECT * FROM F5T2_ACTED WHERE field_office = '".$this->carrySql($field_office)."' and transfer_date is NULL and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 					if($query){
 						if($query->num_rows() > 0){
 							$data = $query->result_array();
@@ -4029,16 +4033,16 @@
 					return;
 				}
 				foreach($array1 as $key => $value){
-					$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+					$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 					if($query_check){
 						if($query_check->num_rows() > 0){
 						}else{
-							$query_check2 = $this->db->query("SELECT docket_no FROM F5T4 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$Y_M."' AND status = 1");
+							$query_check2 = $this->db->query("SELECT docket_no FROM F5T4 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 							if($query_check2){
 								if($query_check2->num_rows() > 0){
 								}else{
 									$datenow = date("Y-m-d H:i:s");
-									$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner_name']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['ppo_recommendation'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest_date'] ."' , investigating_officer=NULL, status=1,source=2,created_by=0,created_date='".$datenow."'";
+									$sql = "INSERT INTO F5T3 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', petitioner = '".$this->carrySql($value['petitioner_name'])."',docket_no='".$this->carrySql($value['docket_no'])."', psir_rec = '".$this->carrySql($value['ppo_recommendation'])."' ,psir_date = '".$this->carrySql($value['psir_date'])."' ,manifest = '".$this->carrySql($value['manifest_date'])."' , investigating_officer=NULL, status=1,source=2,created_by=0,created_date='".$datenow."'";
 									$query_insert = $this->db->query($sql);
 								}
 							}
@@ -4054,7 +4058,7 @@
 				$result = $this->carryInsertRows;
 			} else {
 				$array1 = array();
-				$query = $this->db->query("SELECT * FROM F5T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+				$query = $this->db->query("SELECT * FROM F5T3 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 				if($query){
 					if($query->num_rows() > 0){
 						$data = $query->result_array();
@@ -4064,7 +4068,7 @@
 					}
 				}
 				$array2 = array();
-				$query = $this->db->query("SELECT * FROM F5T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+				$query = $this->db->query("SELECT * FROM F5T4 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 				if($query){
 					if($query->num_rows() > 0){
 						$data = $query->result_array();
@@ -4080,11 +4084,11 @@
 				return;
 			}
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F5T3 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 				if($query_check){
 					if($query_check->num_rows() > 0){
 					}else{
-						$sql = "INSERT INTO F5T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', petitioner = '".$value['petitioner']."',docket_no='".$value['docket_no']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F5T3 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', petitioner = '".$this->carrySql($value['petitioner'])."',docket_no='".$this->carrySql($value['docket_no'])."', psir_rec = '".$this->carrySql($value['psir_rec'])."' ,psir_date = '".$this->carrySql($value['psir_date'])."' ,manifest = '".$this->carrySql($value['manifest'])."' , investigating_officer='".$this->carrySql($value['investigating_officer'])."', status=1,source=2,created_by=0";
 						$query_insert = $this->db->query($sql);
 					}
 				}
@@ -4113,7 +4117,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T5 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T5 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 
 			$array1 = array();
 			if($query){
@@ -4128,7 +4132,7 @@
 
 
 
-			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T6_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT docket_no,petitioner,received_date ,investigating_officer,field_office,field_office_id,referring_office,reasons FROM F5T6_RCV WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 
 			
 			if($query){
@@ -4147,7 +4151,7 @@
 
 
 
-			$query = $this->db->query("SELECT docket_no,petitioner FROM F5T6_CMPLTD WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT docket_no,petitioner FROM F5T6_CMPLTD WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 
 			$array2 = array();
 			if($query){
@@ -4174,7 +4178,7 @@
 				if ($officeId !== '') {
 					$value['field_office_id'] = $officeId;
 				}
-				$query_check = $this->db->query("SELECT docket_no FROM F5T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F5T5 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4183,25 +4187,25 @@
 						$this->pushF5T5CarryOverToPpis($value, $officeId);
 					}else{
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F5T5 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', received_date = '".$value['received_date']."'";
+						$sql = "INSERT INTO F5T5 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', received_date = '".$this->carrySql($value['received_date'])."'";
 
 						if (isset($value['petitioner'])) {
-						    $sql .= ", petitioner = '".$value['petitioner']."'";
+						    $sql .= ", petitioner = '".$this->carrySql($value['petitioner'])."'";
 						}
 
 						if (isset($value['investigating_officer'])) {
-						    $sql .= ", investigating_officer='".$value['investigating_officer']."'";
+						    $sql .= ", investigating_officer='".$this->carrySql($value['investigating_officer'])."'";
 						}
 
 						if (isset($value['reasons'])) {
-						    $sql .= ", reasons='".$value['reasons']."'";
+						    $sql .= ", reasons='".$this->carrySql($value['reasons'])."'";
 						}
 
 						if (isset($value['field_office_id']) && $value['field_office_id'] !== '') {
-						    $sql .= ", field_office_id='".$value['field_office_id']."'";
+						    $sql .= ", field_office_id='".$this->carrySql($value['field_office_id'])."'";
 						}
 
-						$sql .= ", referring_office='".$value['referring_office']."', status=1, source=2, created_by=0";
+						$sql .= ", referring_office='".$this->carrySql($value['referring_office'])."', status=1, source=2, created_by=0";
 
 						$query_insert = $this->db->query($sql);
 						if ($query_insert) {
@@ -4236,7 +4240,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F5T7 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT * FROM F5T7 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 
 			$array1 = array();
 			if($query){
@@ -4250,7 +4254,7 @@
 			}
 
 
-			$query = $this->db->query("SELECT * FROM F5T8 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT * FROM F5T8 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 
 			
 			if($query){
@@ -4266,7 +4270,7 @@
 
 			#var_dump($array1);
 
-			$query = $this->db->query("SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and disposed_decision != 'Extension of Probation Period' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT * FROM F5T11 WHERE field_office = '".$this->carrySql($field_office)."' and disposed_decision != 'Extension of Probation Period' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 
 			$array2 = array();
 			if($query){
@@ -4287,7 +4291,7 @@
 			}
 			carry_insert_migrate_f5t7_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F5T7 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F5T7 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4296,7 +4300,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F5T7 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."',case_classification='".$value['case_classification']."', received_date = '".$value['received_date'] ."' , supervising_officer='".$value['supervising_officer']."', probation_start='".$value['probation_start']."', probation_end='".$value['probation_end']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F5T7 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."',case_classification='".$this->carrySql($value['case_classification'])."', received_date = '".$this->carrySql($value['received_date'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', probation_start='".$this->carrySql($value['probation_start'])."', probation_end='".$this->carrySql($value['probation_end'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 						// echo $query_insert;
@@ -4332,7 +4336,7 @@
 			#echo $curr_date;
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
-			$sql = "SELECT * FROM F5T10 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
+			$sql = "SELECT * FROM F5T10 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1";
 			#echo $sql;
 			$query = $this->db->query($sql);
 
@@ -4347,7 +4351,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date`  FROM F5T9 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1");
+			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date`  FROM F5T9 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1");
 
 			
 			if($query){
@@ -4362,7 +4366,7 @@
 
 
 			$array2 = array();
-			$sql = "SELECT * FROM F5T11 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
+			$sql = "SELECT * FROM F5T11 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1";
 			$query = $this->db->query($sql);
 
 			if($query){
@@ -4382,7 +4386,7 @@
 			}
 			carry_insert_migrate_f5t10_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F5T10 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F5T10 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4391,7 +4395,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F5T10 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F5T10 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', probationer = '".$this->carrySql($value['probationer'])."',docket_no='".$this->carrySql($value['docket_no'])."', submitted_decision = '".$this->carrySql($value['submitted_decision'])."' ,submitted_date = '".$this->carrySql($value['submitted_date'])."' ,supervising_officer = '".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						#echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -4424,7 +4428,7 @@
 			#echo $curr_date;
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
-			$sql = "SELECT * FROM F5T12 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
+			$sql = "SELECT * FROM F5T12 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1";
 			#echo $sql;
 			$query = $this->db->query($sql);
 
@@ -4439,7 +4443,7 @@
 				}
 			}
 
-			$sql = "SELECT * FROM F5T13_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
+			$sql = "SELECT * FROM F5T13_RCV WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1";
 			#echo $sql;
 			$query = $this->db->query($sql);
 
@@ -4456,7 +4460,7 @@
 			#var_dump($array1);
 
 			$array2 = array();
-			$sql = "SELECT * FROM F5T13_TERM WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' AND status = 1";
+			$sql = "SELECT * FROM F5T13_TERM WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' AND status = 1";
 			#echo $sql;
 			$query = $this->db->query($sql);
 
@@ -4479,7 +4483,7 @@
 			}
 			carry_insert_migrate_f5t12_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F5T12 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F5T12 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4488,7 +4492,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F5T12 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', probationer = '".$value['probationer']."',docket_no='".$value['docket_no']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' ,case_classification = '".$value['case_classification'] ."' ,supervising_officer = '".$value['supervising_officer'] ."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F5T12 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', probationer = '".$this->carrySql($value['probationer'])."',docket_no='".$this->carrySql($value['docket_no'])."', referral_office = '".$this->carrySql($value['referral_office'])."' ,received_date = '".$this->carrySql($value['received_date'])."' ,case_classification = '".$this->carrySql($value['case_classification'])."' ,supervising_officer = '".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						#echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -4548,7 +4552,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T1 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
+			$query = $this->db->query("SELECT * FROM F21T1 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' and status = '1'");
 
 			$array1 = array();
 			if($query){
@@ -4563,7 +4567,7 @@
 
 
 
-			$query = $this->db->query("SELECT *, petitioner_name as `petitioner`, received_date as `date_rcv`, investigating_officer_name as `investigating_officer`  FROM F21T2_RCV WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
+			$query = $this->db->query("SELECT *, petitioner_name as `petitioner`, received_date as `date_rcv`, investigating_officer_name as `investigating_officer`  FROM F21T2_RCV WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' and status = '1'");
 
 			
 			if($query){
@@ -4580,7 +4584,7 @@
 			#var_dump($array1);
 
 
-			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
+			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' and status = '1'");
 
 			$array2 = array();
 			if($query){
@@ -4601,7 +4605,7 @@
 			}
 			carry_insert_migrate_f21t1_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T1 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T1 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4610,7 +4614,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T1 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', date_rcv = '".$value['date_rcv'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T1 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', petitioner = '".$this->carrySql($value['petitioner'])."', date_rcv = '".$this->carrySql($value['date_rcv'])."' , investigating_officer='".$this->carrySql($value['investigating_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -4644,7 +4648,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T3 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
+			$query = $this->db->query("SELECT * FROM F21T3 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' and status = '1'");
 
 			$array1 = array();
 			if($query){
@@ -4657,7 +4661,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
+			$query = $this->db->query("SELECT * FROM F21T2_ACTED WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' and status = '1'");
 
 			
 			if($query){
@@ -4672,7 +4676,7 @@
 
 
 
-			$query = $this->db->query("SELECT * FROM F21T4 WHERE field_office = '".$field_office."' and Y_M = '".$Y_M."' and status = '1'");
+			$query = $this->db->query("SELECT * FROM F21T4 WHERE field_office = '".$this->carrySql($field_office)."' and Y_M = '".$this->carrySql($Y_M)."' and status = '1'");
 
 			$array2 = array();
 			if($query){
@@ -4693,7 +4697,7 @@
 			}
 			carry_insert_migrate_f21t3_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T3 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T3 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and status = '1' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4702,24 +4706,24 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						// $sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', psir_rec = '".$value['psir_rec'] ."' ,psir_date = '".$value['psir_date'] ."' ,manifest = '".$value['manifest'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
+						// $sql = "INSERT INTO F21T3 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', petitioner = '".$this->carrySql($value['petitioner'])."', psir_rec = '".$this->carrySql($value['psir_rec'])."' ,psir_date = '".$this->carrySql($value['psir_date'])."' ,manifest = '".$this->carrySql($value['manifest'])."' , investigating_officer='".$this->carrySql($value['investigating_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
-						$sql = "INSERT INTO F21T3 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."',psir_date = '".$value['psir_date']."'";
+						$sql = "INSERT INTO F21T3 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."',psir_date = '".$this->carrySql($value['psir_date'])."'";
 
 						if (isset($value['petitioner'])) {
-						    $sql .= ", petitioner = '".$value['petitioner']."'";
+						    $sql .= ", petitioner = '".$this->carrySql($value['petitioner'])."'";
 						}
 
 						if (isset($value['psir_rec'])) {
-						    $sql .= ", psir_rec = '".$value['psir_rec']."'";
+						    $sql .= ", psir_rec = '".$this->carrySql($value['psir_rec'])."'";
 						}
 
 						if (isset($value['manifest'])) {
-						    $sql .= ", manifest = '".$value['manifest']."'";
+						    $sql .= ", manifest = '".$this->carrySql($value['manifest'])."'";
 						}
 
 						if (isset($value['investigating_officer'])) {
-						    $sql .= ", investigating_officer = '".$value['investigating_officer']."'";
+						    $sql .= ", investigating_officer = '".$this->carrySql($value['investigating_officer'])."'";
 						}
 
 						$sql .= ", status = 1, source = 2, created_by = 0";
@@ -4755,7 +4759,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T5 WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T5 WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -4768,7 +4772,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T6_RCV WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T6_RCV WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			if($query){
 				if($query->num_rows() > 0){
@@ -4782,7 +4786,7 @@
 
 
 
-			$query = $this->db->query("SELECT * FROM F21T6_CMPLTD WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T6_CMPLTD WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -4803,7 +4807,7 @@
 			}
 			carry_insert_migrate_f21t5_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T5 WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T5 WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4812,7 +4816,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T5 SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', petitioner = '".$value['petitioner']."', referring_office = '".$value['referring_office'] ."' ,received_date = '".$value['received_date'] ."' ,reasons = '".$value['reasons'] ."' , investigating_officer='".$value['investigating_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T5 SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', petitioner = '".$this->carrySql($value['petitioner'])."', referring_office = '".$this->carrySql($value['referring_office'])."' ,received_date = '".$this->carrySql($value['received_date'])."' ,reasons = '".$this->carrySql($value['reasons'])."' , investigating_officer='".$this->carrySql($value['investigating_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 						// echo $query_insert;
@@ -4845,7 +4849,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T7_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T7_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -4858,7 +4862,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T8_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T8_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			if($query){
 				if($query->num_rows() > 0){
@@ -4872,7 +4876,7 @@
 
 
 
-			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -4885,7 +4889,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			//$array2 = array();
 			if($query){
@@ -4908,7 +4912,7 @@
 			}
 			carry_insert_migrate_f21t7_pardon_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and status = '1' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and status = '1' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -4917,7 +4921,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T7_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T7_PARDON SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', case_classification = '".$this->carrySql($value['case_classification'])."' ,received_date = '".$this->carrySql($value['received_date'])."' ,probation_start = '".$this->carrySql($value['probation_start'])."' , probation_end = '".$this->carrySql($value['probation_end'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -4950,7 +4954,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T7_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T7_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -4963,7 +4967,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T8_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T8_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			if($query){
 				if($query->num_rows() > 0){
@@ -4975,7 +4979,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -4987,7 +4991,7 @@
 					
 				}
 			}
-			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			//$array2 = array();
 			if($query){
@@ -5009,7 +5013,7 @@
 			}
 			carry_insert_migrate_f21t7_parol_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T7_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -5018,7 +5022,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T7_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', case_classification = '".$value['case_classification'] ."' ,received_date = '".$value['received_date'] ."' ,probation_start = '".$value['probation_start'] ."' , probation_end = '".$value['probation_end'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T7_PAROL SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', case_classification = '".$this->carrySql($value['case_classification'])."' ,received_date = '".$this->carrySql($value['received_date'])."' ,probation_start = '".$this->carrySql($value['probation_start'])."' , probation_end = '".$this->carrySql($value['probation_end'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -5051,7 +5055,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T10_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T10_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -5065,7 +5069,7 @@
 			}
 
 			
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 			if($query){
 				if($query->num_rows() > 0){
 					$data = $query->result_array();
@@ -5076,7 +5080,7 @@
 			}
 
 
-			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T11_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -5097,7 +5101,7 @@
 			}
 			carry_insert_migrate_f21t10_pardon_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -5106,7 +5110,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T10_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T10_PARDON SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', submitted_decision = '".$this->carrySql($value['submitted_decision'])."' ,submitted_date = '".$this->carrySql($value['submitted_date'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -5138,7 +5142,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T10_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T10_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -5151,7 +5155,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT *, disposed_decision as `submitted_decision`,disposed_date as `submitted_date` FROM F21T9_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 			if($query){
 				if($query->num_rows() > 0){
 					$data = $query->result_array();
@@ -5161,7 +5165,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T11_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -5182,7 +5186,7 @@
 			}
 			carry_insert_migrate_f21t10_parol_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T10_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -5191,7 +5195,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T10_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T10_PAROL SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', submitted_decision = '".$this->carrySql($value['submitted_decision'])."' ,submitted_date = '".$this->carrySql($value['submitted_date'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -5225,7 +5229,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T12_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T12_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -5239,7 +5243,7 @@
 			}
 
 
-			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T13_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -5260,7 +5264,7 @@
 			}
 			carry_insert_migrate_f21t12_pardon_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -5269,7 +5273,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T12_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T12_PARDON SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', submitted_decision = '".$this->carrySql($value['submitted_decision'])."' ,submitted_date = '".$this->carrySql($value['submitted_date'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -5302,7 +5306,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T12_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T12_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -5316,7 +5320,7 @@
 			}
 
 
-			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T13_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -5337,7 +5341,7 @@
 			}
 			carry_insert_migrate_f21t12_parol_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T12_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -5346,7 +5350,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T12_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', submitted_decision = '".$value['submitted_decision'] ."' ,submitted_date = '".$value['submitted_date'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T12_PAROL SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', submitted_decision = '".$this->carrySql($value['submitted_decision'])."' ,submitted_date = '".$this->carrySql($value['submitted_date'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -5378,7 +5382,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$query = $this->db->query("SELECT * FROM F21T14_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T14_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array1 = array();
 			if($query){
@@ -5391,7 +5395,7 @@
 				}
 			}
 
-			$query = $this->db->query("SELECT * FROM F21T15_RCV_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T15_RCV_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			#$array1 = array();
 			if($query){
@@ -5405,7 +5409,7 @@
 			}
 
 
-			$query = $this->db->query("SELECT * FROM F21T15_TERM_PARDON WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'");
+			$query = $this->db->query("SELECT * FROM F21T15_TERM_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'");
 
 			$array2 = array();
 			if($query){
@@ -5426,7 +5430,7 @@
 			}
 			carry_insert_migrate_f21t14_pardon_v2:
 			foreach($result as $key => $value){
-				$query_check = $this->db->query("SELECT docket_no FROM F21T14_PARDON WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'");
+				$query_check = $this->db->query("SELECT docket_no FROM F21T14_PARDON WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'");
 
 				
 				if($query_check){
@@ -5435,7 +5439,7 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						$sql = "INSERT INTO F21T14_PARDON SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', status=1,source=2,created_by=0";
+						$sql = "INSERT INTO F21T14_PARDON SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', referral_office = '".$this->carrySql($value['referral_office'])."' ,received_date = '".$this->carrySql($value['received_date'])."' , case_classification = '".$this->carrySql($value['case_classification'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', status=1,source=2,created_by=0";
 						// echo $sql;
 						$query_insert = $this->db->query($sql);
 
@@ -5468,7 +5472,7 @@
 			$date_transfer = date("Y-m",strtotime("+1 month",$curr_date));
 			// echo "\nTransferring to date: ".$date_transfer."\n";
 
-			$sql = "SELECT * FROM F21T14_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'";
+			$sql = "SELECT * FROM F21T14_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'";
 			#echo "\n".$sql;
 			$query = $this->db->query($sql);
 
@@ -5484,7 +5488,7 @@
 				}
 			}
 
-			$sql = "SELECT * FROM F21T15_RCV_PAROL WHERE field_office = '".$field_office."' and status = '1' and Y_M = '".$Y_M."'";
+			$sql = "SELECT * FROM F21T15_RCV_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and status = '1' and Y_M = '".$this->carrySql($Y_M)."'";
 			#echo "\n".$sql;
 			$query = $this->db->query($sql);
 
@@ -5500,7 +5504,7 @@
 				}
 			}
 
-			$sql = "SELECT * FROM F21T15_TERM_PAROL WHERE field_office = '".$field_office."' and  status = '1' and Y_M = '".$Y_M."'";
+			$sql = "SELECT * FROM F21T15_TERM_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and  status = '1' and Y_M = '".$this->carrySql($Y_M)."'";
 			#echo "\n".$sql;
 			$query = $this->db->query($sql);
 
@@ -5524,7 +5528,7 @@
 			}
 			carry_insert_migrate_f21t14_parol_v2:
 			foreach($result as $key => $value){
-				$sql = "SELECT docket_no FROM F21T14_PAROL WHERE field_office = '".$field_office."' and docket_no ='".$value['docket_no']."' and Y_M = '".$date_transfer."'";
+				$sql = "SELECT docket_no FROM F21T14_PAROL WHERE field_office = '".$this->carrySql($field_office)."' and docket_no ='".$this->carrySql($value['docket_no'])."' and Y_M = '".$this->carrySql($date_transfer)."'";
 				#echo "\n".$sql;
 				$query_check = $this->db->query($sql);
 
@@ -5537,12 +5541,12 @@
 					}else{
 						//INSERT
 						// echo "\nINSERTING ".$value['docket_no']."...";
-						// $sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."', ". (isset($value['reasons']) ? "reasons='".$value['reasons']."" : "")."', status=1,source=2,created_by=0";
+						// $sql = "INSERT INTO F21T14_PAROL SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', referral_office = '".$this->carrySql($value['referral_office'])."' ,received_date = '".$this->carrySql($value['received_date'])."' , case_classification = '".$this->carrySql($value['case_classification'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."', ". (isset($value['reasons']) ? "reasons='".$value['reasons']."" : "")."', status=1,source=2,created_by=0";
 
-						$sql = "INSERT INTO F21T14_PAROL SET field_office = '".$field_office."', Y_M = '".$date_transfer."', docket_no='".$value['docket_no']."', probationer = '".$value['probationer']."', referral_office = '".$value['referral_office'] ."' ,received_date = '".$value['received_date'] ."' , case_classification = '".$value['case_classification'] ."' , supervising_officer='".$value['supervising_officer']."'";
+						$sql = "INSERT INTO F21T14_PAROL SET field_office = '".$this->carrySql($field_office)."', Y_M = '".$this->carrySql($date_transfer)."', docket_no='".$this->carrySql($value['docket_no'])."', probationer = '".$this->carrySql($value['probationer'])."', referral_office = '".$this->carrySql($value['referral_office'])."' ,received_date = '".$this->carrySql($value['received_date'])."' , case_classification = '".$this->carrySql($value['case_classification'])."' , supervising_officer='".$this->carrySql($value['supervising_officer'])."'";
 
 						if (isset($value['reasons'])) {
-						    $sql .= ", reasons = '".$value['reasons']."'";
+						    $sql .= ", reasons = '".$this->carrySql($value['reasons'])."'";
 						}
 
 						$sql .= ", status = 1, source = 2, created_by = 0";
