@@ -3814,7 +3814,13 @@
 			if (!isset($payload->field_office) || trim((string) $payload->field_office) === '' || !isset($payload->Y_M)) {
 				return $this->carryOverFail('The carry over request is missing the field office or month.');
 			}
-			$payload->field_office = trim((string) $payload->field_office);
+			$payload->field_office = $this->carryOfficeName($payload->field_office);
+			if ($payload->field_office === '') {
+				return $this->carryOverFail('Choose one field office before carry over.');
+			}
+			if (isset($payload->officeId)) {
+				$payload->officeId = $this->carryOfficeKey($payload->officeId);
+			}
 			$payload->Y_M = trim((string) $payload->Y_M);
 			$next = $this->carryOverNextMonth($payload->Y_M);
 			if ($next === null) {
@@ -3867,11 +3873,30 @@
 			return 'http://127.0.0.1:8000';
 		}
 
-		private function resolveF5T1OfficeId($value, $fallbackOfficeId){
-			if (isset($value['field_office_id']) && $value['field_office_id'] !== '' && $value['field_office_id'] !== null) {
-				return $value['field_office_id'];
+		private function carryOfficeName($name) {
+			$name = trim((string) $name);
+			if ($name === '' || strcasecmp($name, 'ALL') === 0 || strcasecmp($name, 'null') === 0 || strcasecmp($name, 'undefined') === 0) {
+				return '';
 			}
-			return $fallbackOfficeId;
+			return $name;
+		}
+
+		private function carryOfficeKey($id) {
+			$id = preg_replace('/[^A-Za-z0-9_-]/', '', trim((string) $id));
+			if ($id === '' || strcasecmp($id, 'ALL') === 0 || $id === '0' || strcasecmp($id, 'null') === 0 || strcasecmp($id, 'undefined') === 0) {
+				return '';
+			}
+			return $id;
+		}
+
+		private function resolveF5T1OfficeId($value, $fallbackOfficeId){
+			if (isset($value['field_office_id'])) {
+				$own = $this->carryOfficeKey($value['field_office_id']);
+				if ($own !== '') {
+					return $own;
+				}
+			}
+			return $this->carryOfficeKey($fallbackOfficeId);
 		}
 
 		private function ppisOpen($path = '/ppis/create') {

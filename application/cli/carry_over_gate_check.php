@@ -272,6 +272,8 @@ $enqueue = between($api, 'private function carryOverEnqueue', 'private function 
 check($enqueue !== '' && strpos($enqueue, '::lineUp') !== false && strpos($enqueue, '::admit') === false && strpos($enqueue, 'carryOverDoUnit') === false, 'enqueue lines an office up and does not run a slice');
 check(strpos($enqueue, "'ready'") !== false, 'enqueue reports whether a worker is free');
 check(strpos($js, 'id="carryover-leave"') === false && strpos($js, "action: \"cancel\"") !== false && strpos($js, 'approvalId: data_id') !== false, 'a waiting approval can close and return the form to New');
+check(strpos($js, 'data-foid=') !== false && strpos($js, 'field_office: carried.name') !== false, 'auto carry over keeps the form field office');
+check(strpos($api, 'function carryOfficeName') !== false && strpos($api, "strcasecmp(\$name, 'ALL')") !== false, 'carry over refuses All, null, and a blank field office');
 $review = file_get_contents($front.'/application/views/form_review.php');
 check(strpos($review, 'id="carryover-leave"') !== false, 'the carry-over window has a close button');
 check(strpos($api, 'function carryOverCancel') !== false && strpos($api, "approval_status = ?") !== false, 'closing a wait sets the form approval back to New');
