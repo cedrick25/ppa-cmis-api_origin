@@ -52,9 +52,12 @@ $base_host = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : 'localhost';
 $base_path = str_replace(basename($_SERVER['SCRIPT_NAME']), '', $_SERVER['SCRIPT_NAME']);
 $config['base_url'] = ($is_https_req ? 'https' : 'http') . '://' . $base_host . $base_path;
 $ppis_local = ($request_host === 'localhost' || $request_host === '127.0.0.1' || $request_host === '');
+$ppis_staging = ($request_host === '192.168.1.170');
 $config['ppis_path'] = $ppis_local
 	? 'http://127.0.0.1:8000'
-	: (($is_https_req ? 'https' : 'http') . '://ppis.probation.gov.ph/8000');
+	: ($ppis_staging
+		? 'http://192.168.1.169:8000'
+		: (($is_https_req ? 'https' : 'http') . '://ppis.probation.gov.ph/8000'));
 
 /* PPIS user service (port 8088) issues the existing file token. Prod binds 127.0.0.1. */
 $ppis_user_service = getenv('PPIS_USER_SERVICE_URL');
@@ -68,7 +71,9 @@ $ppis_file_service = getenv('PPIS_FILE_SERVICE_URL');
 if (!is_string($ppis_file_service) || $ppis_file_service === '') {
 	$ppis_file_service = $ppis_local
 		? 'http://127.0.0.1:8080'
-		: (($is_https_req ? 'https' : 'http') . '://ppis.probation.gov.ph/8080');
+		: ($ppis_staging
+			? 'http://192.168.1.169:8080'
+			: (($is_https_req ? 'https' : 'http') . '://ppis.probation.gov.ph/8080'));
 }
 $config['ppis_file_service'] = rtrim($ppis_file_service, '/');
 
