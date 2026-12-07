@@ -247,6 +247,17 @@ class Api extends CI_Controller {
 		echo $this->API_model->migrate_trigger($payload);
 	}
 
+	public function ppis_failed()
+	{
+		echo $this->API_model->ppisFailedList();
+	}
+
+	public function ppis_retry()
+	{
+		$payload = json_decode(file_get_contents('php://input'));
+		echo $this->API_model->ppisRetryFailed($payload);
+	}
+
 	public function migrate_trigger_f21()
 	{
 		$payload = json_decode(file_get_contents('php://input'));
