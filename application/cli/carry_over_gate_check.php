@@ -86,6 +86,47 @@ array_shift($run['ppis']);
 $run = Carry_over_state::notePpis($run, false, 6);
 check((int) $run['ppis_misses'] === 1 && !Carry_over_state::stepIsDone($run, 0) && count($run['ppis']) === 1, 'a miss leaves the remaining PPIS item queued');
 
+$run = Carry_over_state::blankRun('F5', 'Office A', '2026-01', '2026-02', null, 1000);
+$run['ppis_ready'] = true;
+$run['ppis'] = array(
+	array('t1', array('docket_no' => 'A'), 'OFF'),
+	array('t1', array('docket_no' => 'B'), 'OFF'),
+	array('t1', array('docket_no' => 'C'), 'OFF'),
+	array('t1', array('docket_no' => 'D'), 'OFF'),
+);
+$guard = 0;
+while (!empty($run['ppis']) && empty($run['ppis_stopped']) && $guard < 4) {
+	array_shift($run['ppis']);
+	$ok = ($guard === 2);
+	$run = Carry_over_state::notePpisAttempt($run, $ok, !$ok, 6);
+	$guard++;
+}
+check((int) $run['ppis_fail_streak'] === 1 && empty($run['ppis_stopped']) && (int) $run['ppis_misses'] === 3, 'a PPIS success clears the failure streak');
+
+$run = Carry_over_state::blankRun('F5', 'Office A', '2026-01', '2026-02', null, 1000);
+$run['ppis_ready'] = true;
+$run['ppis'] = array(
+	array('t1', array('docket_no' => 'A'), 'OFF'),
+	array('t1', array('docket_no' => 'B'), 'OFF'),
+	array('t1', array('docket_no' => 'C'), 'OFF'),
+	array('t1', array('docket_no' => 'D'), 'OFF'),
+	array('t1', array('docket_no' => 'E'), 'OFF'),
+);
+$guard = 0;
+while (!empty($run['ppis']) && empty($run['ppis_stopped']) && $guard < 5) {
+	array_shift($run['ppis']);
+	$run = Carry_over_state::notePpisAttempt($run, false, true, 6);
+	$guard++;
+	if (!empty($run['ppis_stopped'])) {
+		$run = Carry_over_state::missRemainingPpis($run, 6);
+	}
+}
+check((int) $guard === 3 && (int) $run['ppis_misses'] === 5 && empty($run['ppis']) && !empty($run['ppis_stopped']) && Carry_over_state::stepIsDone($run, 0), 'three PPIS failures stop the run and count the unsent dockets');
+$run['ppis'] = array(array('t5', array('docket_no' => 'F'), 'OFF'), array('t5', array('docket_no' => 'G'), 'OFF'));
+$run['ppis_ready'] = true;
+$run = Carry_over_state::missRemainingPpis($run, 6);
+check((int) $run['ppis_misses'] === 7 && empty($run['ppis']) && !empty($run['ppis_stopped']), 'a stopped run drops a later PPIS queue without calling PPIS');
+
 $decoded = json_decode(json_encode(Carry_over_state::blankRun('F5', 'Office A', '2026-01', '2026-02', null, 1000)), true);
 check(Carry_over_state::storedOnlyStep($decoded['only_step']) === null, 'a full-form run keeps only_step empty after it is saved');
 check(count(Carry_over_state::scopeSteps(array('only_step' => Carry_over_state::storedOnlyStep($decoded['only_step'])), 6)) === 6, 'a full-form run still covers every table');
@@ -176,7 +217,12 @@ $rollbackAt = strpos($unit, 'trans_rollback');
 $commitAt = strpos($unit, 'trans_commit');
 $noteAt = strpos($unit, 'noteSlice');
 check($unit !== '' && $rollbackAt !== false && $commitAt !== false && $noteAt !== false && $rollbackAt < $commitAt && $commitAt < $noteAt, 'a failed slice rolls back before the cursor is recorded');
-check(strpos($unit, 'ppisCurlTimeout = 8') !== false && strpos($unit, 'notePpis') !== false, 'PPIS is drained one docket at a time after the insert');
+check(strpos($unit, 'carryOverDrainPpis') !== false && strpos($unit, 'ppisCurlTimeout = 3') !== false && strpos($unit, 'curl_multi_init') !== false, 'PPIS is drained in a short batch after the insert');
+$stoppedAt = strpos($unit, 'ppis_stopped');
+$openAt = strpos($unit, 'ppisOpen');
+check($stoppedAt !== false && $openAt !== false && $stoppedAt < $openAt, 'a stopped run drops the queue before any PPIS call');
+check(strpos($api, 'CURLOPT_CONNECTTIMEOUT, 2') !== false && strpos($api, 'CURLOPT_CONNECTTIMEOUT, 5') === false, 'PPIS connect timeout is 2 seconds');
+check(strpos($api, 'private $ppisCurlTimeout = 20;') !== false, 'a single PPIS create outside the drain keeps the 20 second response cap');
 check(strpos($unit, 'reconnect(') === false, 'a slice does not reconnect inside its transaction');
 check(strpos($api, 'set_time_limit(0)') === false, 'set_time_limit(0) is gone from the carry-over model');
 check(strpos($api, 'Carry_over_state::$execLimit') !== false, 'chunk execution uses the 25 second limit');
@@ -220,6 +266,7 @@ check(strpos($js, "action: 'enqueue'") !== false, 'carry-over lines up on the in
 check(strpos($js, '(result.position || 1) === 1') === false && strpos($js, 'result.ready') !== false, 'a queued office posts a chunk only when a worker is free');
 $widget = file_get_contents($front.'/application/views/widgets/widget_filter_migration.php');
 check(strpos($widget, 'multiple="multiple"') === false && strpos($widget, 'select2') === false && strpos($manual, '.select2(') === false && strpos($manual, 'id="manual-rows"') !== false && strpos($manual, 'Add Field Office') !== false && strpos($manual, 'id="manual-add-message"') !== false, 'the migration page picks one office and adds further offices from the progress window');
+check(strpos($manual, 'job.position') !== false && strpos($manual, 'manualKeepVisible') !== false, 'a waiting office stays on screen when nothing else in this window is running');
 $enqueue = between($api, 'private function carryOverEnqueue', 'private function carryOverChunk');
 check($enqueue !== '' && strpos($enqueue, '::lineUp') !== false && strpos($enqueue, '::admit') === false && strpos($enqueue, 'carryOverDoUnit') === false, 'enqueue lines an office up and does not run a slice');
 check(strpos($enqueue, "'ready'") !== false, 'enqueue reports whether a worker is free');

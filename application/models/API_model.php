@@ -2921,6 +2921,12 @@
 			if (!isset($run['ppis_misses'])) {
 				$run['ppis_misses'] = 0;
 			}
+			if (!isset($run['ppis_fail_streak'])) {
+				$run['ppis_fail_streak'] = 0;
+			}
+			if (!isset($run['ppis_stopped'])) {
+				$run['ppis_stopped'] = false;
+			}
 			if (!isset($run['ppis_ready'])) {
 				$run['ppis_ready'] = false;
 			}
@@ -3249,21 +3255,8 @@
 					$run['tick'] = (int) $run['tick'] + 1;
 					return array('failed' => false, 'run' => $run, 'labelStep' => $step);
 				}
-				$item = array_shift($run['ppis']);
-				$this->ppisCurlTimeout = 8;
 				$this->carryOverKeep = false;
-				$ok = false;
-				if (is_array($item) && count($item) >= 3) {
-					if ($item[0] === 't1') {
-						$ok = $this->pushF5T1CarryOverToPpis($item[1], $item[2]);
-					} else {
-						$ok = $this->pushF5T5CarryOverToPpis($item[1], $item[2]);
-					}
-				} else {
-					log_message('error', 'PPIS carry-over skipped, missing office or docket: ');
-				}
-				$this->ppisCurlTimeout = 20;
-				$run = Carry_over_state::notePpis($run, $ok, $stepCount);
+				$run = $this->carryOverDrainPpis($run, $stepCount);
 				return array('failed' => false, 'run' => $run, 'labelStep' => $step);
 			}
 			if (!isset($run['lists'][$key]) || !is_array($run['lists'][$key])) {
@@ -3324,6 +3317,134 @@
 			return array('failed' => false, 'run' => $run, 'labelStep' => $step);
 		}
 
+		private function carryOverDrainPpis($run, $stepCount) {
+			if (!empty($run['ppis_stopped'])) {
+				return Carry_over_state::missRemainingPpis($run, $stepCount);
+			}
+			$this->ppisCurlTimeout = 3;
+			$started = microtime(true);
+			$httpCalls = 0;
+			$ch = $this->ppisOpen();
+			if ($ch === false) {
+				$this->ppisCurlTimeout = 20;
+				log_message('error', 'PPIS carry-over could not open a connection');
+				return $run;
+			}
+			try {
+				while (!empty($run['ppis']) && empty($run['ppis_stopped'])) {
+					if ($httpCalls >= 6) {
+						break;
+					}
+					if ($httpCalls > 0 && (microtime(true) - $started) + 3 > 18) {
+						break;
+					}
+					$item = array_shift($run['ppis']);
+					$built = $this->ppisCarryItem($item);
+					if ($built === null) {
+						$run = Carry_over_state::notePpis($run, false, $stepCount);
+						continue;
+					}
+					$result = $this->ppisPost($ch, $built);
+					$httpCalls++;
+					$run = Carry_over_state::notePpisAttempt($run, $result['ok'], !$result['ok'], $stepCount);
+					if (!empty($run['ppis_stopped'])) {
+						$run = Carry_over_state::missRemainingPpis($run, $stepCount);
+						break;
+					}
+					if ($httpCalls === 1 && !empty($result['ok']) && $result['seconds'] < 1) {
+						// shortcut: parallel HTTP/1.1 opens one connection per docket, replace with a PPIS list create
+						$run = $this->ppisParallelRest($run, $ch, $stepCount, 10 - $httpCalls);
+						break;
+					}
+				}
+			} finally {
+				curl_close($ch);
+				$this->ppisCurlTimeout = 20;
+			}
+			return $run;
+		}
+
+		private function ppisParallelRest($run, $ch, $stepCount, $room) {
+			$posts = array();
+			$index = 0;
+			while ($room > 0 && isset($run['ppis'][$index])) {
+				$built = $this->ppisCarryItem($run['ppis'][$index]);
+				if ($built === null) {
+					array_splice($run['ppis'], $index, 1);
+					$run = Carry_over_state::notePpis($run, false, $stepCount);
+					continue;
+				}
+				$posts[] = $built;
+				$index++;
+				$room--;
+			}
+			if (!$posts) {
+				return $run;
+			}
+			$mh = curl_multi_init();
+			$handles = array();
+			if ($mh !== false) {
+				foreach ($posts as $built) {
+					$easy = $this->ppisOpen();
+					if ($easy === false) {
+						break;
+					}
+					curl_setopt($easy, CURLOPT_POSTFIELDS, json_encode($built['payload']));
+					curl_multi_add_handle($mh, $easy);
+					$handles[] = array('ch' => $easy, 'built' => $built);
+				}
+			}
+			if ($mh === false || count($handles) !== count($posts)) {
+				foreach ($handles as $entry) {
+					curl_multi_remove_handle($mh, $entry['ch']);
+					curl_close($entry['ch']);
+				}
+				if ($mh !== false) {
+					curl_multi_close($mh);
+				}
+				foreach ($posts as $built) {
+					if (!empty($run['ppis_stopped'])) {
+						return Carry_over_state::missRemainingPpis($run, $stepCount);
+					}
+					array_shift($run['ppis']);
+					$result = $this->ppisPost($ch, $built);
+					$run = Carry_over_state::notePpisAttempt($run, $result['ok'], !$result['ok'], $stepCount);
+				}
+				if (!empty($run['ppis_stopped'])) {
+					return Carry_over_state::missRemainingPpis($run, $stepCount);
+				}
+				return $run;
+			}
+			$running = null;
+			do {
+				$status = curl_multi_exec($mh, $running);
+				if ($running) {
+					if (curl_multi_select($mh, 1.0) === -1) {
+						usleep(100000);
+					}
+				}
+			} while ($running && $status === CURLM_OK);
+			foreach ($handles as $entry) {
+				array_shift($run['ppis']);
+				$easy = $entry['ch'];
+				$errno = curl_errno($easy);
+				$http = (int) curl_getinfo($easy, CURLINFO_HTTP_CODE);
+				$body = curl_multi_getcontent($easy);
+				$ok = !$errno && $http >= 200 && $http < 300;
+				if (!$ok) {
+					log_message('error', $entry['built']['label'].' '.$entry['built']['docket'].' HTTP '.$http.' curl '.$errno.' body '.$body);
+				}
+				$run = Carry_over_state::notePpisAttempt($run, $ok, !$ok, $stepCount);
+				curl_multi_remove_handle($mh, $easy);
+				curl_close($easy);
+			}
+			curl_multi_close($mh);
+			if (!empty($run['ppis_stopped'])) {
+				$run = Carry_over_state::missRemainingPpis($run, $stepCount);
+			}
+			return $run;
+		}
+
 		private function carryOverApplyOutcome($runId, $outcome, $finished) {
 			return $this->carryOverWithGate(function ($gate) use ($runId, $outcome, $finished) {
 				$runs = $this->carryOverLoadGateRuns($gate);
@@ -3337,6 +3458,8 @@
 				$fresh['done_steps'] = $worked['done_steps'];
 				$fresh['ppis'] = $worked['ppis'];
 				$fresh['ppis_misses'] = $worked['ppis_misses'];
+				$fresh['ppis_fail_streak'] = isset($worked['ppis_fail_streak']) ? (int) $worked['ppis_fail_streak'] : 0;
+				$fresh['ppis_stopped'] = !empty($worked['ppis_stopped']);
 				$fresh['ppis_ready'] = $worked['ppis_ready'];
 				$fresh['lists'] = $worked['lists'];
 				$fresh['tick'] = $worked['tick'];
@@ -3611,51 +3734,119 @@
 			return $fallbackOfficeId;
 		}
 
+		private function ppisOpen() {
+			$ch = curl_init($this->ppis_base_url().'/ppis/create');
+			if ($ch === false) {
+				return false;
+			}
+			curl_setopt($ch, CURLOPT_POST, true);
+			curl_setopt($ch, CURLOPT_HTTPHEADER, array('Content-Type: application/json'));
+			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+			curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
+			curl_setopt($ch, CURLOPT_TIMEOUT, $this->ppisCurlTimeout);
+			curl_setopt($ch, CURLOPT_TCP_KEEPALIVE, 1);
+			return $ch;
+		}
+
+		private function ppisPost($ch, $built) {
+			curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($built['payload']));
+			$body = curl_exec($ch);
+			$errno = curl_errno($ch);
+			$http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+			$seconds = (float) curl_getinfo($ch, CURLINFO_TOTAL_TIME);
+			if ($errno || $http < 200 || $http >= 300) {
+				log_message('error', $built['label'].' '.$built['docket'].' HTTP '.$http.' curl '.$errno.' body '.$body);
+				return array('ok' => false, 'seconds' => $seconds);
+			}
+			return array('ok' => true, 'seconds' => $seconds);
+		}
+
+		private function ppisCarryItem($item) {
+			if (!is_array($item) || count($item) < 3) {
+				log_message('error', 'PPIS carry-over skipped, missing office or docket: ');
+				return null;
+			}
+			if ($item[0] === 't1') {
+				return $this->f5t1PpisBody($item[1], $item[2]);
+			}
+			return $this->f5t5PpisBody($item[1], $item[2]);
+		}
+
+		private function f5t1PpisBody($value, $officeId) {
+			$docketNo = isset($value['docket_no']) ? $value['docket_no'] : '';
+			$officeId = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $officeId);
+			if ($docketNo === '' || $officeId === '') {
+				log_message('error', 'PPIS carry-over skipped, missing office or docket: '.$docketNo);
+				return null;
+			}
+			return array(
+				'docket' => $docketNo,
+				'label' => 'PPIS carry-over failed for',
+				'payload' => array(
+					'clientType' => 'PROBATIONER',
+					'docketNumber' => $docketNo,
+					'fullName' => isset($value['petitioner']) ? $value['petitioner'] : '',
+					'firstName' => null,
+					'middleName' => null,
+					'lastName' => null,
+					'suffixName' => null,
+					'receivedDateByPPO' => isset($value['date_rcv']) ? $value['date_rcv'] : null,
+					'fieldOfficeId' => $officeId,
+					'investigatingOfficer' => isset($value['investigating_officer']) ? $value['investigating_officer'] : '',
+					'manualDocket' => false,
+					'createdBy' => '0',
+					'type' => 'PIS_INV_CARRY_OVER',
+				),
+			);
+		}
+
+		private function f5t5PpisBody($value, $officeId) {
+			$docketNo = isset($value['docket_no']) ? $value['docket_no'] : '';
+			$officeId = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $officeId);
+			if ($docketNo === '' || $officeId === '') {
+				log_message('error', 'PPIS courtesy carry-over skipped, missing office or docket: '.$docketNo);
+				return null;
+			}
+			return array(
+				'docket' => $docketNo,
+				'label' => 'PPIS courtesy carry-over failed for',
+				'payload' => array(
+					'clientType' => 'PROBATIONER',
+					'docketNumber' => $docketNo,
+					'fullName' => isset($value['petitioner']) ? $value['petitioner'] : '',
+					'firstName' => null,
+					'middleName' => null,
+					'lastName' => null,
+					'suffixName' => null,
+					'receivedDateByPPO' => isset($value['received_date']) ? $value['received_date'] : null,
+					'fieldOfficeId' => $officeId,
+					'investigatingOfficer' => isset($value['investigating_officer']) ? $value['investigating_officer'] : '',
+					'referringOfficeId' => isset($value['referring_office']) ? $value['referring_office'] : '',
+					'remarks' => isset($value['reasons']) ? $value['reasons'] : '',
+					'manualDocket' => false,
+					'createdBy' => '0',
+					'type' => 'PIS_CSINV_CARRY_OVER',
+				),
+			);
+		}
+
 		private function pushF5T1CarryOverToPpis($value, $officeId){
 			if ($this->carryOverKeep) {
 				$this->ppisCarryOverQueue[] = array('t1', $value, $officeId);
 				return true;
 			}
-			$docketNo = isset($value['docket_no']) ? $value['docket_no'] : '';
-			$officeId = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $officeId);
-			if ($docketNo === '' || $officeId === '') {
-				log_message('error', 'PPIS carry-over skipped, missing office or docket: '.$docketNo);
+			$built = $this->f5t1PpisBody($value, $officeId);
+			if ($built === null) {
 				return false;
 			}
-
-			$payload = array(
-				'clientType' => 'PROBATIONER',
-				'docketNumber' => $docketNo,
-				'fullName' => isset($value['petitioner']) ? $value['petitioner'] : '',
-				'firstName' => null,
-				'middleName' => null,
-				'lastName' => null,
-				'suffixName' => null,
-				'receivedDateByPPO' => isset($value['date_rcv']) ? $value['date_rcv'] : null,
-				'fieldOfficeId' => $officeId,
-				'investigatingOfficer' => isset($value['investigating_officer']) ? $value['investigating_officer'] : '',
-				'manualDocket' => false,
-				'createdBy' => '0',
-				'type' => 'PIS_INV_CARRY_OVER',
-			);
-
-			$url = $this->ppis_base_url().'/ppis/create';
-			$ch = curl_init($url);
-			curl_setopt($ch, CURLOPT_POST, true);
-			curl_setopt($ch, CURLOPT_HTTPHEADER, array('Content-Type: application/json'));
-			curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-			curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-			curl_setopt($ch, CURLOPT_TIMEOUT, $this->ppisCurlTimeout);
-			$body = curl_exec($ch);
-			$errno = curl_errno($ch);
-			$http = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+			$ch = $this->ppisOpen();
+			if ($ch === false) {
+				log_message('error', 'PPIS carry-over failed for '.$built['docket'].' HTTP 0 curl 0 body ');
+				return false;
+			}
+			$result = $this->ppisPost($ch, $built);
 			curl_close($ch);
-			if ($errno || $http < 200 || $http >= 300) {
-				log_message('error', 'PPIS carry-over failed for '.$docketNo.' HTTP '.$http.' curl '.$errno.' body '.$body);
-				return false;
-			}
-			return true;
+			return $result['ok'];
 		}
 
 		private function pushF5T5CarryOverToPpis($value, $officeId){
@@ -3663,48 +3854,18 @@
 				$this->ppisCarryOverQueue[] = array('t5', $value, $officeId);
 				return true;
 			}
-			$docketNo = isset($value['docket_no']) ? $value['docket_no'] : '';
-			$officeId = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $officeId);
-			if ($docketNo === '' || $officeId === '') {
-				log_message('error', 'PPIS courtesy carry-over skipped, missing office or docket: '.$docketNo);
+			$built = $this->f5t5PpisBody($value, $officeId);
+			if ($built === null) {
 				return false;
 			}
-
-			$payload = array(
-				'clientType' => 'PROBATIONER',
-				'docketNumber' => $docketNo,
-				'fullName' => isset($value['petitioner']) ? $value['petitioner'] : '',
-				'firstName' => null,
-				'middleName' => null,
-				'lastName' => null,
-				'suffixName' => null,
-				'receivedDateByPPO' => isset($value['received_date']) ? $value['received_date'] : null,
-				'fieldOfficeId' => $officeId,
-				'investigatingOfficer' => isset($value['investigating_officer']) ? $value['investigating_officer'] : '',
-				'referringOfficeId' => isset($value['referring_office']) ? $value['referring_office'] : '',
-				'remarks' => isset($value['reasons']) ? $value['reasons'] : '',
-				'manualDocket' => false,
-				'createdBy' => '0',
-				'type' => 'PIS_CSINV_CARRY_OVER',
-			);
-
-			$url = $this->ppis_base_url().'/ppis/create';
-			$ch = curl_init($url);
-			curl_setopt($ch, CURLOPT_POST, true);
-			curl_setopt($ch, CURLOPT_HTTPHEADER, array('Content-Type: application/json'));
-			curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-			curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-			curl_setopt($ch, CURLOPT_TIMEOUT, $this->ppisCurlTimeout);
-			$body = curl_exec($ch);
-			$errno = curl_errno($ch);
-			$http = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+			$ch = $this->ppisOpen();
+			if ($ch === false) {
+				log_message('error', 'PPIS courtesy carry-over failed for '.$built['docket'].' HTTP 0 curl 0 body ');
+				return false;
+			}
+			$result = $this->ppisPost($ch, $built);
 			curl_close($ch);
-			if ($errno || $http < 200 || $http >= 300) {
-				log_message('error', 'PPIS courtesy carry-over failed for '.$docketNo.' HTTP '.$http.' curl '.$errno.' body '.$body);
-				return false;
-			}
-			return true;
+			return $result['ok'];
 		}
 
 		public function migrate_f5t1_v2($payload){
