@@ -73,10 +73,9 @@ check(!Carry_over_state::stepIsDone($run, 1), 'Table 3 is not done after phase 0
 $run = Carry_over_state::blankRun('F5', 'Office A', '2026-01', '2026-02', null, 1000);
 $run['status'] = 'running';
 $run['lists']['0:0'] = array(array('docket_no' => 'P1'));
-$notedAt = time();
 $run = Carry_over_state::noteSlice($run, 1, 1, array(array('t1', array('docket_no' => 'P1'), 'OFF')), 6);
 check(!empty($run['ppis_ready']) && !Carry_over_state::stepIsDone($run, 0) && count($run['ppis']) === 1, 'a Table 1 slice commits before PPIS and does not finish the table');
-check((int) $run['ppis_hold_until'] >= $notedAt + 8 && (int) $run['ppis_batch_tries'] === 0, 'PPIS waits 8 seconds after the table rows are saved');
+check((int) $run['ppis_hold_until'] === 0 && (int) $run['ppis_batch_tries'] === 0, 'PPIS is sent as soon as the table rows are saved');
 array_shift($run['ppis']);
 $run = Carry_over_state::notePpis($run, false, 6);
 check((int) $run['ppis_misses'] === 1 && Carry_over_state::stepIsDone($run, 0), 'a PPIS miss is counted and the saved table stays done');
@@ -95,39 +94,13 @@ $run['ppis'] = array(
 	array('t1', array('docket_no' => 'B'), 'OFF'),
 	array('t1', array('docket_no' => 'C'), 'OFF'),
 	array('t1', array('docket_no' => 'D'), 'OFF'),
-);
-$guard = 0;
-while (!empty($run['ppis']) && empty($run['ppis_stopped']) && $guard < 4) {
-	array_shift($run['ppis']);
-	$ok = ($guard === 2);
-	$run = Carry_over_state::notePpisAttempt($run, $ok, !$ok, 6);
-	$guard++;
-}
-check((int) $run['ppis_fail_streak'] === 1 && empty($run['ppis_stopped']) && (int) $run['ppis_misses'] === 3, 'a PPIS success clears the failure streak');
-
-$run = Carry_over_state::blankRun('F5', 'Office A', '2026-01', '2026-02', null, 1000);
-$run['ppis_ready'] = true;
-$run['ppis'] = array(
-	array('t1', array('docket_no' => 'A'), 'OFF'),
-	array('t1', array('docket_no' => 'B'), 'OFF'),
-	array('t1', array('docket_no' => 'C'), 'OFF'),
-	array('t1', array('docket_no' => 'D'), 'OFF'),
 	array('t1', array('docket_no' => 'E'), 'OFF'),
 );
-$guard = 0;
-while (!empty($run['ppis']) && empty($run['ppis_stopped']) && $guard < 5) {
+for ($i = 0; $i < 3; $i++) {
 	array_shift($run['ppis']);
-	$run = Carry_over_state::notePpisAttempt($run, false, true, 6);
-	$guard++;
-	if (!empty($run['ppis_stopped'])) {
-		$run = Carry_over_state::missRemainingPpis($run, 6);
-	}
+	$run = Carry_over_state::notePpis($run, false, 6);
 }
-check((int) $guard === 3 && (int) $run['ppis_misses'] === 5 && empty($run['ppis']) && !empty($run['ppis_stopped']) && Carry_over_state::stepIsDone($run, 0), 'three PPIS failures stop the run and count the unsent dockets');
-$run['ppis'] = array(array('t5', array('docket_no' => 'F'), 'OFF'), array('t5', array('docket_no' => 'G'), 'OFF'));
-$run['ppis_ready'] = true;
-$run = Carry_over_state::missRemainingPpis($run, 6);
-check((int) $run['ppis_misses'] === 7 && empty($run['ppis']) && !empty($run['ppis_stopped']), 'a stopped run drops a later PPIS queue without calling PPIS');
+check((int) $run['ppis_misses'] === 3 && count($run['ppis']) === 2 && !Carry_over_state::stepIsDone($run, 0), 'failed PPIS dockets are counted and the ones not sent stay queued');
 
 $decoded = json_decode(json_encode(Carry_over_state::blankRun('F5', 'Office A', '2026-01', '2026-02', null, 1000)), true);
 check(Carry_over_state::storedOnlyStep($decoded['only_step']) === null, 'a full-form run keeps only_step empty after it is saved');
@@ -221,16 +194,15 @@ $noteAt = strpos($unit, 'noteSlice');
 check($unit !== '' && $rollbackAt !== false && $commitAt !== false && $noteAt !== false && $rollbackAt < $commitAt && $commitAt < $noteAt, 'a failed slice rolls back before the cursor is recorded');
 check(strpos($unit, 'carryOverDrainPpis') !== false && strpos($unit, '/ppis/create-batch') !== false && strpos($unit, 'curl_multi_init') === false, 'PPIS carry-over sends the queued dockets in one batch');
 check(strpos($unit, 'ppisSaveRetry') !== false, 'a failed PPIS docket is kept for a later send');
-check(strpos($unit, '/ppis/carry-over-status') !== false && strpos($unit, 'ppis_confirming') !== false && strpos($unit, 'if ($tries < 2)') === false, 'a PPIS batch that does not answer is checked before it is saved, and is not posted again');
+$drain = between($api, 'private function carryOverDrainPpis', 'private function ppisReadStatus');
+check($drain !== '' && strpos($drain, 'ppisFailPosted') !== false && strpos($drain, '/ppis/carry-over-status') === false && strpos($drain, 'ppisCurlTimeout = 15') === false && strpos($drain, 'time() + 8') === false && strpos($drain, 'time() + 15') === false && strpos($drain, 'missRemainingPpis') === false, 'create-batch reports only the dockets in a failed request, with no 15-8-15 wait');
 check(Carry_over_state::ppisVerdict('PIS_INV_CARRY_OVER', 'PIS_INV_CARRY_OVER') === 'accepted', 'a docket already on investigation carry-over is accepted');
 check(Carry_over_state::ppisVerdict('PIS_INV', 'PIS_INV_CARRY_OVER') === 'pending', 'an investigation docket is still waiting to be reclassified');
 check(Carry_over_state::ppisVerdict('MISSING', 'PIS_INV_CARRY_OVER') === 'missing', 'a missing docket is not treated as saved');
 check(Carry_over_state::ppisVerdict('PIS_SUP', 'PIS_INV_CARRY_OVER') === 'skipped', 'another docket type is left unchanged');
 check(Carry_over_state::ppisVerdict('PIS_CSINV', 'PIS_CSINV_CARRY_OVER') === 'pending', 'a courtesy investigation docket is still waiting to be reclassified');
 check(Carry_over_state::ppisVerdict('PIS_CSINV_CARRY_OVER', 'PIS_CSINV_CARRY_OVER') === 'accepted', 'a courtesy carry-over docket is accepted');
-$stoppedAt = strpos($unit, 'ppis_stopped');
-$openAt = strpos($unit, 'ppisOpen');
-check($stoppedAt !== false && $openAt !== false && $stoppedAt < $openAt, 'a stopped run drops the queue before any PPIS call');
+check(strpos($drain, 'ppisSaveQueuedFailures') === false, 'dockets that were not in the PPIS request are not reported');
 check(strpos($api, 'CURLOPT_CONNECTTIMEOUT, 2') !== false && strpos($api, 'CURLOPT_CONNECTTIMEOUT, 5') === false, 'PPIS connect timeout is 2 seconds');
 check(strpos($api, 'private $ppisCurlTimeout = 20;') !== false, 'a single PPIS create outside the drain keeps the 20 second response cap');
 check(strpos($unit, 'reconnect(') === false, 'a slice does not reconnect inside its transaction');
@@ -239,6 +211,8 @@ check(strpos($api, 'Carry_over_state::$execLimit') !== false, 'chunk execution u
 check(strpos(between($api, 'protected function prepareManualCarryOver', 'protected function openManualSection'), 'set_time_limit(25)') !== false, 'the manual prepare path is limited to 25 seconds');
 $f5 = between($api, 'public function migrate_f5t1_v2', 'public function migrate_f5t1(');
 check(strpos($f5, 'SELECT docket_no FROM F5T1') !== false && strpos($f5, 'SELECT docket_no FROM F5T5') !== false, 'Table 1 and Table 5 still skip dockets that already exist next month');
+$f5t3 = between($api, 'public function migrate_f5t3_v2', 'public function migrate_f5t5_v2');
+check($f5t3 !== '' && strpos($f5t3, 'CarryOverToPpis') === false, 'Form 5 Table 3 is saved in CMIS and is not sent to PPIS');
 check(strpos($f5, 'reconnect(') === false && strpos($f5, 'carryListOnly') !== false, 'Form 5 chunks list once and insert a slice');
 $f21 = between($api, 'public function migrate_f21t1_v2', 'public function migrate_f21t1(');
 check($f21 !== '' && strpos($f21, 'reconnect(') === false && strpos($f21, 'carryListOnly') !== false, 'Form 21 chunks list once and insert a slice');

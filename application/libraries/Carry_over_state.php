@@ -174,7 +174,7 @@ class Carry_over_state {
 		}
 		if (!empty($run['ppis'])) {
 			$run['ppis_ready'] = true;
-			$run['ppis_hold_until'] = time() + 8;
+			$run['ppis_hold_until'] = 0;
 			$run['ppis_batch_tries'] = 0;
 			return $run;
 		}
@@ -206,35 +206,6 @@ class Carry_over_state {
 		$run['tick'] = (int) $run['tick'] + 1;
 		if (empty($run['ppis'])) {
 			$run['ppis_ready'] = false;
-			$run = self::afterTableDone($run, $stepCount);
-		}
-		return $run;
-	}
-
-	public static function notePpisAttempt($run, $ok, $transportFail, $stepCount) {
-		if (empty($run['ppis_stopped'])) {
-			if ($ok) {
-				$run['ppis_fail_streak'] = 0;
-			} else if ($transportFail) {
-				$run['ppis_fail_streak'] = (int) (isset($run['ppis_fail_streak']) ? $run['ppis_fail_streak'] : 0) + 1;
-				if ((int) $run['ppis_fail_streak'] >= 3) {
-					$run['ppis_stopped'] = true;
-				}
-			}
-		}
-		return self::notePpis($run, (bool) $ok, $stepCount);
-	}
-
-	public static function missRemainingPpis($run, $stepCount) {
-		$left = (isset($run['ppis']) && is_array($run['ppis'])) ? count($run['ppis']) : 0;
-		$run['ppis_misses'] = (int) (isset($run['ppis_misses']) ? $run['ppis_misses'] : 0) + $left;
-		$run['ppis'] = array();
-		$run['ppis_ready'] = false;
-		$run['ppis_hold_until'] = 0;
-		$run['ppis_batch_tries'] = 0;
-		$run['ppis_stopped'] = true;
-		$run['tick'] = (int) (isset($run['tick']) ? $run['tick'] : 0) + 1;
-		if (!self::stepIsDone($run, (int) $run['cursor']['step'])) {
 			$run = self::afterTableDone($run, $stepCount);
 		}
 		return $run;
