@@ -2937,6 +2937,17 @@
 			if (!isset($run['ppis_batch_tries'])) {
 				$run['ppis_batch_tries'] = 0;
 			}
+			if (!isset($run['ppis_confirming'])) {
+				$run['ppis_confirming'] = 0;
+			}
+			$run['ppis_confirming'] = (int) $run['ppis_confirming'];
+			if (!isset($run['ppis_confirm_deadline'])) {
+				$run['ppis_confirm_deadline'] = 0;
+			}
+			$run['ppis_confirm_deadline'] = (int) $run['ppis_confirm_deadline'];
+			if (!isset($run['ppis_confirm_reason'])) {
+				$run['ppis_confirm_reason'] = '';
+			}
 			if (!isset($run['tick'])) {
 				$run['tick'] = 0;
 			}
@@ -3045,9 +3056,11 @@
 				}
 				$body['ppisWait'] = true;
 				$body['ppisWaitMs'] = $waitMs;
-				$body['message'] = ($waitMs >= 5000)
-					? 'Form rows are saved. Sending docket numbers to PPIS in a few seconds.'
-					: 'Sending the next dockets to PPIS.';
+				$body['message'] = !empty($run['ppis_confirming'])
+					? 'Checking which dockets PPIS already saved.'
+					: (($waitMs >= 5000)
+						? 'Form rows are saved. Sending docket numbers to PPIS in a few seconds.'
+						: 'Sending the next dockets to PPIS.');
 			}
 			if (!$asChunk && isset($run['status']) && $run['status'] === 'queued' && !$finished) {
 				$position = Carry_over_state::position($gate, $runId);
@@ -3344,6 +3357,9 @@
 		}
 
 		private function carryOverDrainPpis($run, $stepCount) {
+			if (!empty($run['ppis_confirming'])) {
+				return $this->ppisConfirmBatch($run, $stepCount);
+			}
 			if (!empty($run['ppis_stopped'])) {
 				$this->ppisSaveQueuedFailures($run, 'PPIS was not called after an earlier failure');
 				return Carry_over_state::missRemainingPpis($run, $stepCount);
@@ -3373,7 +3389,7 @@
 			try {
 				if ($ch === false) {
 					log_message('error', 'PPIS carry-over could not open a connection');
-					return $this->ppisDeferFailedBatch($run, $posts, $stepCount, 'PPIS did not respond');
+					return $this->ppisDeferFailedBatch($run, $posts, 'PPIS did not respond', 0);
 				}
 				curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(array('items' => $items)));
 				$body = curl_exec($ch);
@@ -3382,7 +3398,9 @@
 				$parsed = $this->ppisBatchResults($body, count($posts));
 				if ($errno || $http < 200 || $http >= 300 || $parsed === null) {
 					log_message('error', 'PPIS carry-over batch HTTP '.$http.' curl '.$errno.' body '.$body);
-					return $this->ppisDeferFailedBatch($run, $posts, $stepCount, 'PPIS did not respond');
+					// shortcut: 70 seconds for a timed-out batch to show up in PPIS, raise it if a batch of 40 still finishes later than that
+					$settle = ($errno === 28 || $errno === 52 || $errno === 56 || $http >= 500) ? 70 : 0;
+					return $this->ppisDeferFailedBatch($run, $posts, 'PPIS did not respond', $settle);
 				}
 				foreach ($parsed as $i => $row) {
 					$queued = isset($run['ppis'][0]) ? $run['ppis'][0] : null;
@@ -3411,15 +3429,96 @@
 			}
 		}
 
-		private function ppisDeferFailedBatch($run, $posts, $stepCount, $reason) {
-			$tries = isset($run['ppis_batch_tries']) ? (int) $run['ppis_batch_tries'] : 0;
-			$tries++;
-			if ($tries < 2) {
-				$run['ppis_batch_tries'] = $tries;
-				$run['ppis_hold_until'] = time() + 8;
-				$run['tick'] = (int) $run['tick'] + 1;
+		private function ppisDeferFailedBatch($run, $posts, $reason, $settleSeconds) {
+			$count = count($posts);
+			if ($count < 1) {
 				return $run;
 			}
+			$settleSeconds = (int) $settleSeconds;
+			if ($settleSeconds < 0) {
+				$settleSeconds = 0;
+			}
+			$run['ppis_confirming'] = $count;
+			$run['ppis_confirm_deadline'] = time() + $settleSeconds;
+			$run['ppis_confirm_reason'] = (string) $reason;
+			$run['ppis_hold_until'] = time() + ($settleSeconds > 0 ? 8 : 0);
+			$run['ppis_batch_tries'] = 0;
+			$run['tick'] = (int) $run['tick'] + 1;
+			return $run;
+		}
+
+		private function ppisConfirmBatch($run, $stepCount) {
+			$want = (int) $run['ppis_confirming'];
+			if ($want < 1 || empty($run['ppis'])) {
+				$run['ppis_confirming'] = 0;
+				return $run;
+			}
+			$posts = array();
+			$index = 0;
+			while ($index < count($run['ppis']) && count($posts) < $want) {
+				$built = $this->ppisCarryItem($run['ppis'][$index]);
+				if ($built === null) {
+					array_splice($run['ppis'], $index, 1);
+					$want--;
+					$run = Carry_over_state::notePpis($run, false, $stepCount);
+					continue;
+				}
+				$posts[] = $built;
+				$index++;
+			}
+			$run['ppis_confirming'] = count($posts);
+			if (!$posts) {
+				return $run;
+			}
+			$items = array();
+			foreach ($posts as $built) {
+				$items[] = $built['payload'];
+			}
+			$parsed = $this->ppisReadStatus($items);
+			$deadline = isset($run['ppis_confirm_deadline']) ? (int) $run['ppis_confirm_deadline'] : time();
+			$reason = (isset($run['ppis_confirm_reason']) && $run['ppis_confirm_reason'] !== '') ? $run['ppis_confirm_reason'] : 'PPIS did not respond';
+			if ($parsed === null) {
+				if (time() < $deadline) {
+					$run['ppis_hold_until'] = min($deadline, time() + 15);
+					$run['tick'] = (int) $run['tick'] + 1;
+					return $run;
+				}
+				return $this->ppisGiveUpBatch($run, $posts, $stepCount, $reason);
+			}
+			if (time() < $deadline) {
+				foreach ($parsed as $i => $row) {
+					$sentType = isset($posts[$i]['payload']['type']) ? $posts[$i]['payload']['type'] : '';
+					$verdict = Carry_over_state::ppisVerdict($row['action'], $sentType);
+					if ($verdict === 'pending' || $verdict === 'missing') {
+						$run['ppis_hold_until'] = min($deadline, time() + 15);
+						$run['tick'] = (int) $run['tick'] + 1;
+						return $run;
+					}
+				}
+			}
+			foreach ($parsed as $i => $row) {
+				$queued = isset($run['ppis'][0]) ? $run['ppis'][0] : null;
+				array_shift($run['ppis']);
+				$sentType = isset($posts[$i]['payload']['type']) ? $posts[$i]['payload']['type'] : '';
+				$verdict = Carry_over_state::ppisVerdict($row['action'], $sentType);
+				$ok = ($verdict === 'accepted' || $verdict === 'skipped');
+				if ($ok) {
+					$this->ppisMarkRetrySent($posts[$i]);
+				} else {
+					$this->ppisSaveRetry($posts[$i], $reason, $this->ppisOfficeName($queued));
+				}
+				$run = Carry_over_state::notePpis($run, $ok, $stepCount);
+			}
+			$run['ppis_confirming'] = 0;
+			$run['ppis_confirm_deadline'] = 0;
+			$run['ppis_confirm_reason'] = '';
+			if (!empty($run['ppis'])) {
+				$run['ppis_hold_until'] = time() + 2;
+			}
+			return $run;
+		}
+
+		private function ppisGiveUpBatch($run, $posts, $stepCount, $reason) {
 			$count = count($posts);
 			for ($i = 0; $i < $count; $i++) {
 				if (empty($run['ppis'])) {
@@ -3430,11 +3529,38 @@
 				$this->ppisSaveRetry($posts[$i], $reason, $this->ppisOfficeName($queued));
 				$run = Carry_over_state::notePpis($run, false, $stepCount);
 			}
+			$run['ppis_confirming'] = 0;
+			$run['ppis_confirm_deadline'] = 0;
+			$run['ppis_confirm_reason'] = '';
 			$run['ppis_batch_tries'] = 0;
 			if (!empty($run['ppis'])) {
 				$run['ppis_hold_until'] = time() + 2;
 			}
 			return $run;
+		}
+
+		private function ppisReadStatus($items) {
+			$this->ppisCurlTimeout = 10;
+			$ch = $this->ppisOpen('/ppis/carry-over-status');
+			try {
+				if ($ch === false || !$items) {
+					return null;
+				}
+				curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(array('items' => $items)));
+				$body = curl_exec($ch);
+				$errno = curl_errno($ch);
+				$http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+				if ($errno || $http < 200 || $http >= 300) {
+					log_message('error', 'PPIS carry-over status HTTP '.$http.' curl '.$errno.' body '.$body);
+					return null;
+				}
+				return $this->ppisBatchResults($body, count($items));
+			} finally {
+				if ($ch !== false) {
+					curl_close($ch);
+				}
+				$this->ppisCurlTimeout = 20;
+			}
 		}
 
 		private function ppisBatchResults($body, $count) {
@@ -3541,10 +3667,70 @@
 			}
 		}
 
+		private function ppisClearRows($rows) {
+			if (!$rows) {
+				return 0;
+			}
+			$cleared = 0;
+			$offset = 0;
+			$total = count($rows);
+			while ($offset < $total) {
+				$slice = array_slice($rows, $offset, 100);
+				$offset += count($slice);
+				$items = array();
+				$usable = array();
+				foreach ($slice as $row) {
+					$docket = isset($row['docket_no']) ? trim((string) $row['docket_no']) : '';
+					$office = isset($row['field_office_id']) ? trim((string) $row['field_office_id']) : '';
+					if ($docket === '' || $office === '') {
+						continue;
+					}
+					$items[] = array('docketNumber' => $docket, 'fieldOfficeId' => $office);
+					$usable[] = $row;
+				}
+				if (!$usable) {
+					continue;
+				}
+				$parsed = $this->ppisReadStatus($items);
+				if ($parsed === null) {
+					return $cleared;
+				}
+				foreach ($parsed as $i => $result) {
+					$verdict = Carry_over_state::ppisVerdict($result['action'], isset($usable[$i]['ppis_type']) ? $usable[$i]['ppis_type'] : '');
+					if ($verdict !== 'accepted' && $verdict !== 'skipped') {
+						continue;
+					}
+					$this->db->query(
+						"UPDATE ppis_retry SET status = 'sent', reason = '', updated_at = NOW() WHERE id = ? AND status = 'failed'",
+						array((int) $usable[$i]['id'])
+					);
+					$cleared++;
+				}
+			}
+			return $cleared;
+		}
+
+		private function ppisClearAlreadySaved($onlyIds) {
+			if (!$this->ppisEnsureRetryTable()) {
+				return 0;
+			}
+			if (is_array($onlyIds)) {
+				if (!$onlyIds) {
+					return 0;
+				}
+				$query = $this->db->query("SELECT id, docket_no, field_office_id, ppis_type FROM ppis_retry WHERE status = 'failed' AND id IN (".implode(',', $onlyIds).")");
+			} else {
+				$query = $this->db->query("SELECT id, docket_no, field_office_id, ppis_type FROM ppis_retry WHERE status = 'failed'");
+			}
+			$rows = $query ? $query->result_array() : array();
+			return $this->ppisClearRows($rows);
+		}
+
 		public function ppisFailedList() {
 			if (!$this->ppisEnsureRetryTable()) {
 				return json_encode(array('status' => 'FAILED', 'message' => 'The retry list could not be opened.', 'rows' => array()));
 			}
+			$this->ppisClearAlreadySaved(null);
 			$query = $this->db->query("SELECT id, docket_no, field_office_id, field_office, full_name, ppis_type, reason, updated_at FROM ppis_retry WHERE status = 'failed' ORDER BY updated_at DESC, id DESC");
 			$rows = $query ? $query->result_array() : array();
 			return json_encode(array('status' => 'SUCCESS', 'rows' => $rows));
@@ -3566,6 +3752,7 @@
 			if (!$sendAll && !$ids) {
 				return json_encode(array('status' => 'FAILED', 'message' => 'Choose a docket to send.', 'sent' => 0, 'failed' => 0, 'left' => 0));
 			}
+			$already = $this->ppisClearAlreadySaved($sendAll ? null : $ids);
 			if ($sendAll) {
 				$query = $this->db->query("SELECT id, payload FROM ppis_retry WHERE status = 'failed' ORDER BY updated_at ASC, id ASC");
 			} else {
@@ -3573,7 +3760,8 @@
 			}
 			$rows = $query ? $query->result_array() : array();
 			if (!$rows) {
-				return json_encode(array('status' => 'SUCCESS', 'message' => 'Nothing is waiting.', 'sent' => 0, 'failed' => 0, 'left' => 0));
+				$message = $already > 0 ? ($already.' already in PPIS.') : 'Nothing is waiting.';
+				return json_encode(array('status' => 'SUCCESS', 'message' => $message, 'sent' => $already, 'failed' => 0, 'left' => 0));
 			}
 			$left = 0;
 			if (count($rows) > 40) {
@@ -3600,7 +3788,11 @@
 			$failed = 0;
 			try {
 				if ($ch === false) {
-					return json_encode(array('status' => 'FAILED', 'message' => 'PPIS did not respond. These dockets are still waiting.', 'sent' => 0, 'failed' => count($kept), 'left' => $left));
+					$message = 'PPIS did not respond. These dockets are still waiting.';
+					if ($already > 0) {
+						$message = $already.' already in PPIS. '.$message;
+					}
+					return json_encode(array('status' => 'FAILED', 'message' => $message, 'sent' => $already, 'failed' => count($kept), 'left' => $left));
 				}
 				curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(array('items' => $items)));
 				$body = curl_exec($ch);
@@ -3609,7 +3801,32 @@
 				$parsed = $this->ppisBatchResults($body, count($kept));
 				if ($errno || $http < 200 || $http >= 300 || $parsed === null) {
 					log_message('error', 'PPIS retry batch HTTP '.$http.' curl '.$errno.' body '.$body);
-					return json_encode(array('status' => 'FAILED', 'message' => 'PPIS did not respond. These dockets are still waiting.', 'sent' => 0, 'failed' => count($kept), 'left' => $left));
+					$checkRows = array();
+					foreach ($kept as $i => $keptRow) {
+						$payload = $items[$i];
+						$checkRows[] = array(
+							'id' => (int) $keptRow['id'],
+							'docket_no' => isset($payload['docketNumber']) ? $payload['docketNumber'] : '',
+							'field_office_id' => isset($payload['fieldOfficeId']) ? $payload['fieldOfficeId'] : '',
+							'ppis_type' => isset($payload['type']) ? $payload['type'] : '',
+						);
+					}
+					$saved = $this->ppisClearRows($checkRows);
+					$still = count($kept) - $saved;
+					$message = 'PPIS did not respond. These dockets are still waiting.';
+					if ($saved > 0) {
+						$message = ($already + $saved).' already in PPIS.';
+						if ($still > 0) {
+							$message .= ' '.$still.' still waiting.';
+						}
+					}
+					return json_encode(array(
+						'status' => $still > 0 ? 'FAILED' : 'SUCCESS',
+						'message' => $message,
+						'sent' => $already + $saved,
+						'failed' => $still,
+						'left' => $left,
+					));
 				}
 				foreach ($parsed as $i => $row) {
 					$ok = $row['action'] === 'CREATED' || $row['action'] === 'RECLASSIFIED' || $row['action'] === 'SKIPPED';
@@ -3628,7 +3845,17 @@
 				}
 				$this->ppisCurlTimeout = 20;
 			}
-			$message = $sent.' sent to PPIS.';
+			$message = '';
+			if ($already > 0) {
+				$message = $already.' already in PPIS.';
+			}
+			if ($sent > 0) {
+				$message .= ($message === '' ? '' : ' ').$sent.' sent to PPIS.';
+			}
+			if ($message === '') {
+				$message = '0 sent to PPIS.';
+			}
+			$sent += $already;
 			if ($failed > 0) {
 				$message .= ' '.$failed.' still waiting.';
 			}
@@ -3656,6 +3883,9 @@
 				$fresh['ppis_ready'] = $worked['ppis_ready'];
 				$fresh['ppis_hold_until'] = isset($worked['ppis_hold_until']) ? (int) $worked['ppis_hold_until'] : 0;
 				$fresh['ppis_batch_tries'] = isset($worked['ppis_batch_tries']) ? (int) $worked['ppis_batch_tries'] : 0;
+				$fresh['ppis_confirming'] = isset($worked['ppis_confirming']) ? (int) $worked['ppis_confirming'] : 0;
+				$fresh['ppis_confirm_deadline'] = isset($worked['ppis_confirm_deadline']) ? (int) $worked['ppis_confirm_deadline'] : 0;
+				$fresh['ppis_confirm_reason'] = isset($worked['ppis_confirm_reason']) ? (string) $worked['ppis_confirm_reason'] : '';
 				$fresh['lists'] = $worked['lists'];
 				$fresh['tick'] = $worked['tick'];
 				$fresh['status'] = $worked['status'];

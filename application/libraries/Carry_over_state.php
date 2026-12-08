@@ -32,6 +32,9 @@ class Carry_over_state {
 			'ppis_ready' => false,
 			'ppis_hold_until' => 0,
 			'ppis_batch_tries' => 0,
+			'ppis_confirming' => 0,
+			'ppis_confirm_deadline' => 0,
+			'ppis_confirm_reason' => '',
 			'lists' => array(),
 			'only_step' => $onlyStep,
 			'tick' => 0,
@@ -176,6 +179,24 @@ class Carry_over_state {
 			return $run;
 		}
 		return self::afterTableDone($run, $stepCount);
+	}
+
+	public static function ppisVerdict($currentType, $sentType) {
+		$currentType = strtoupper(trim((string) $currentType));
+		$sentType = strtoupper(trim((string) $sentType));
+		if ($currentType !== '' && $currentType === $sentType) {
+			return 'accepted';
+		}
+		if ($currentType === '' || $currentType === 'MISSING') {
+			return 'missing';
+		}
+		if ($sentType === 'PIS_INV_CARRY_OVER' && $currentType === 'PIS_INV') {
+			return 'pending';
+		}
+		if ($sentType === 'PIS_CSINV_CARRY_OVER' && $currentType === 'PIS_CSINV') {
+			return 'pending';
+		}
+		return 'skipped';
 	}
 
 	public static function notePpis($run, $ok, $stepCount) {
