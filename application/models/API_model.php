@@ -2931,6 +2931,12 @@
 			if (!isset($run['ppis_ready'])) {
 				$run['ppis_ready'] = false;
 			}
+			if (!isset($run['ppis_hold_until'])) {
+				$run['ppis_hold_until'] = 0;
+			}
+			if (!isset($run['ppis_batch_tries'])) {
+				$run['ppis_batch_tries'] = 0;
+			}
 			if (!isset($run['tick'])) {
 				$run['tick'] = 0;
 			}
@@ -3031,6 +3037,18 @@
 				'sliceDone' => $sliceDone,
 				'sliceTotal' => $sliceTotal,
 			);
+			$holdUntil = isset($run['ppis_hold_until']) ? (int) $run['ppis_hold_until'] : 0;
+			if (!$finished && !empty($run['ppis_ready']) && $holdUntil > time()) {
+				$waitMs = ($holdUntil - time()) * 1000;
+				if ($waitMs < 1) {
+					$waitMs = 1;
+				}
+				$body['ppisWait'] = true;
+				$body['ppisWaitMs'] = $waitMs;
+				$body['message'] = ($waitMs >= 5000)
+					? 'Form rows are saved. Sending docket numbers to PPIS in a few seconds.'
+					: 'Sending the next dockets to PPIS.';
+			}
 			if (!$asChunk && isset($run['status']) && $run['status'] === 'queued' && !$finished) {
 				$position = Carry_over_state::position($gate, $runId);
 				$body['status'] = 'QUEUED';
@@ -3256,6 +3274,11 @@
 					$run['tick'] = (int) $run['tick'] + 1;
 					return array('failed' => false, 'run' => $run, 'labelStep' => $step);
 				}
+				$holdUntil = isset($run['ppis_hold_until']) ? (int) $run['ppis_hold_until'] : 0;
+				if ($holdUntil > time()) {
+					$run['tick'] = (int) $run['tick'] + 1;
+					return array('failed' => false, 'run' => $run, 'labelStep' => $step);
+				}
 				$this->carryOverKeep = false;
 				$run = $this->carryOverDrainPpis($run, $stepCount);
 				return array('failed' => false, 'run' => $run, 'labelStep' => $step);
@@ -3283,6 +3306,8 @@
 					$run['cursor']['offset'] = 0;
 				} else if (!empty($run['ppis'])) {
 					$run['ppis_ready'] = true;
+					$run['ppis_hold_until'] = time() + 8;
+					$run['ppis_batch_tries'] = 0;
 				} else {
 					$run = Carry_over_state::afterTableDone($run, $stepCount);
 				}
@@ -3348,8 +3373,7 @@
 			try {
 				if ($ch === false) {
 					log_message('error', 'PPIS carry-over could not open a connection');
-					$this->ppisSaveQueuedFailures($run, 'PPIS did not respond');
-					return Carry_over_state::missRemainingPpis($run, $stepCount);
+					return $this->ppisDeferFailedBatch($run, $posts, $stepCount, 'PPIS did not respond');
 				}
 				curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(array('items' => $items)));
 				$body = curl_exec($ch);
@@ -3358,8 +3382,7 @@
 				$parsed = $this->ppisBatchResults($body, count($posts));
 				if ($errno || $http < 200 || $http >= 300 || $parsed === null) {
 					log_message('error', 'PPIS carry-over batch HTTP '.$http.' curl '.$errno.' body '.$body);
-					$this->ppisSaveQueuedFailures($run, 'PPIS did not respond');
-					return Carry_over_state::missRemainingPpis($run, $stepCount);
+					return $this->ppisDeferFailedBatch($run, $posts, $stepCount, 'PPIS did not respond');
 				}
 				foreach ($parsed as $i => $row) {
 					$queued = isset($run['ppis'][0]) ? $run['ppis'][0] : null;
@@ -3375,6 +3398,10 @@
 					}
 					$run = Carry_over_state::notePpis($run, $ok, $stepCount);
 				}
+				$run['ppis_batch_tries'] = 0;
+				if (!empty($run['ppis'])) {
+					$run['ppis_hold_until'] = time() + 2;
+				}
 				return $run;
 			} finally {
 				if ($ch !== false) {
@@ -3382,6 +3409,32 @@
 				}
 				$this->ppisCurlTimeout = 20;
 			}
+		}
+
+		private function ppisDeferFailedBatch($run, $posts, $stepCount, $reason) {
+			$tries = isset($run['ppis_batch_tries']) ? (int) $run['ppis_batch_tries'] : 0;
+			$tries++;
+			if ($tries < 2) {
+				$run['ppis_batch_tries'] = $tries;
+				$run['ppis_hold_until'] = time() + 8;
+				$run['tick'] = (int) $run['tick'] + 1;
+				return $run;
+			}
+			$count = count($posts);
+			for ($i = 0; $i < $count; $i++) {
+				if (empty($run['ppis'])) {
+					break;
+				}
+				$queued = $run['ppis'][0];
+				array_shift($run['ppis']);
+				$this->ppisSaveRetry($posts[$i], $reason, $this->ppisOfficeName($queued));
+				$run = Carry_over_state::notePpis($run, false, $stepCount);
+			}
+			$run['ppis_batch_tries'] = 0;
+			if (!empty($run['ppis'])) {
+				$run['ppis_hold_until'] = time() + 2;
+			}
+			return $run;
 		}
 
 		private function ppisBatchResults($body, $count) {
@@ -3601,6 +3654,8 @@
 				$fresh['ppis_fail_streak'] = isset($worked['ppis_fail_streak']) ? (int) $worked['ppis_fail_streak'] : 0;
 				$fresh['ppis_stopped'] = !empty($worked['ppis_stopped']);
 				$fresh['ppis_ready'] = $worked['ppis_ready'];
+				$fresh['ppis_hold_until'] = isset($worked['ppis_hold_until']) ? (int) $worked['ppis_hold_until'] : 0;
+				$fresh['ppis_batch_tries'] = isset($worked['ppis_batch_tries']) ? (int) $worked['ppis_batch_tries'] : 0;
 				$fresh['lists'] = $worked['lists'];
 				$fresh['tick'] = $worked['tick'];
 				$fresh['status'] = $worked['status'];

@@ -73,8 +73,10 @@ check(!Carry_over_state::stepIsDone($run, 1), 'Table 3 is not done after phase 0
 $run = Carry_over_state::blankRun('F5', 'Office A', '2026-01', '2026-02', null, 1000);
 $run['status'] = 'running';
 $run['lists']['0:0'] = array(array('docket_no' => 'P1'));
+$notedAt = time();
 $run = Carry_over_state::noteSlice($run, 1, 1, array(array('t1', array('docket_no' => 'P1'), 'OFF')), 6);
 check(!empty($run['ppis_ready']) && !Carry_over_state::stepIsDone($run, 0) && count($run['ppis']) === 1, 'a Table 1 slice commits before PPIS and does not finish the table');
+check((int) $run['ppis_hold_until'] >= $notedAt + 8 && (int) $run['ppis_batch_tries'] === 0, 'PPIS waits 8 seconds after the table rows are saved');
 array_shift($run['ppis']);
 $run = Carry_over_state::notePpis($run, false, 6);
 check((int) $run['ppis_misses'] === 1 && Carry_over_state::stepIsDone($run, 0), 'a PPIS miss is counted and the saved table stays done');
@@ -219,6 +221,7 @@ $noteAt = strpos($unit, 'noteSlice');
 check($unit !== '' && $rollbackAt !== false && $commitAt !== false && $noteAt !== false && $rollbackAt < $commitAt && $commitAt < $noteAt, 'a failed slice rolls back before the cursor is recorded');
 check(strpos($unit, 'carryOverDrainPpis') !== false && strpos($unit, '/ppis/create-batch') !== false && strpos($unit, 'curl_multi_init') === false, 'PPIS carry-over sends the queued dockets in one batch');
 check(strpos($unit, 'ppisSaveRetry') !== false, 'a failed PPIS docket is kept for a later send');
+check(strpos($unit, 'ppis_batch_tries') !== false && strpos($unit, 'time() + 8') !== false && strpos($unit, 'time() + 2') !== false, 'a failed PPIS batch is sent once more after 8 seconds, then only that batch is saved');
 $stoppedAt = strpos($unit, 'ppis_stopped');
 $openAt = strpos($unit, 'ppisOpen');
 check($stoppedAt !== false && $openAt !== false && $stoppedAt < $openAt, 'a stopped run drops the queue before any PPIS call');

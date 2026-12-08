@@ -30,6 +30,8 @@ class Carry_over_state {
 			'ppis_fail_streak' => 0,
 			'ppis_stopped' => false,
 			'ppis_ready' => false,
+			'ppis_hold_until' => 0,
+			'ppis_batch_tries' => 0,
 			'lists' => array(),
 			'only_step' => $onlyStep,
 			'tick' => 0,
@@ -110,6 +112,8 @@ class Carry_over_state {
 		}
 		$run['done_steps'] = $done;
 		$run['ppis_ready'] = false;
+		$run['ppis_hold_until'] = 0;
+		$run['ppis_batch_tries'] = 0;
 		$scope = self::scopeSteps($run, $stepCount);
 		foreach ($scope as $s) {
 			if (!in_array($s, $done, true)) {
@@ -167,6 +171,8 @@ class Carry_over_state {
 		}
 		if (!empty($run['ppis'])) {
 			$run['ppis_ready'] = true;
+			$run['ppis_hold_until'] = time() + 8;
+			$run['ppis_batch_tries'] = 0;
 			return $run;
 		}
 		return self::afterTableDone($run, $stepCount);
@@ -203,6 +209,8 @@ class Carry_over_state {
 		$run['ppis_misses'] = (int) (isset($run['ppis_misses']) ? $run['ppis_misses'] : 0) + $left;
 		$run['ppis'] = array();
 		$run['ppis_ready'] = false;
+		$run['ppis_hold_until'] = 0;
+		$run['ppis_batch_tries'] = 0;
 		$run['ppis_stopped'] = true;
 		$run['tick'] = (int) (isset($run['tick']) ? $run['tick'] : 0) + 1;
 		if (!self::stepIsDone($run, (int) $run['cursor']['step'])) {
