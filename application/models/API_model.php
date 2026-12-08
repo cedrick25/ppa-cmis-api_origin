@@ -3384,9 +3384,14 @@
 				$errno = curl_errno($ch);
 				$http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
 				$parsed = $this->ppisBatchResults($body, count($posts));
+				if ($errno === 28) {
+					// PPIS usually finishes the save after this wait, so a timeout is not retried.
+					log_message('error', 'PPIS carry-over batch timed out after the request was sent');
+					return $this->ppisFinishPosted($run, count($posts), $stepCount);
+				}
 				if ($errno || $http < 200 || $http >= 300 || $parsed === null) {
 					log_message('error', 'PPIS carry-over batch HTTP '.$http.' curl '.$errno.' body '.$body);
-					$reason = ($errno === 28) ? 'PPIS timed out' : 'PPIS did not respond';
+					$reason = ($http === 500) ? 'PPIS returned 500' : 'PPIS did not respond';
 					return $this->ppisFailPosted($run, $posts, $stepCount, $reason);
 				}
 				foreach ($parsed as $i => $row) {
@@ -3421,6 +3426,17 @@
 				array_shift($run['ppis']);
 				$this->ppisSaveRetry($posts[$i], $reason, $this->ppisOfficeName($queued));
 				$run = Carry_over_state::notePpis($run, false, $stepCount);
+			}
+			return $run;
+		}
+
+		private function ppisFinishPosted($run, $count, $stepCount) {
+			for ($i = 0; $i < $count; $i++) {
+				if (empty($run['ppis'])) {
+					break;
+				}
+				array_shift($run['ppis']);
+				$run = Carry_over_state::notePpis($run, true, $stepCount);
 			}
 			return $run;
 		}
@@ -3587,6 +3603,7 @@
 			if (!$this->ppisEnsureRetryTable()) {
 				return 0;
 			}
+			$this->db->query("UPDATE ppis_retry SET status = 'sent', reason = '', updated_at = NOW() WHERE status = 'failed' AND reason = 'PPIS timed out'");
 			if (is_array($onlyIds)) {
 				if (!$onlyIds) {
 					return 0;

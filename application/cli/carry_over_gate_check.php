@@ -196,6 +196,9 @@ check(strpos($unit, 'carryOverDrainPpis') !== false && strpos($unit, '/ppis/crea
 check(strpos($unit, 'ppisSaveRetry') !== false, 'a failed PPIS docket is kept for a later send');
 $drain = between($api, 'private function carryOverDrainPpis', 'private function ppisReadStatus');
 check($drain !== '' && strpos($drain, 'ppisFailPosted') !== false && strpos($drain, '/ppis/carry-over-status') === false && strpos($drain, 'ppisCurlTimeout = 15') === false && strpos($drain, 'time() + 8') === false && strpos($drain, 'time() + 15') === false && strpos($drain, 'missRemainingPpis') === false, 'create-batch reports only the dockets in a failed request, with no 15-8-15 wait');
+$timedOut = between($api, 'private function ppisFinishPosted', 'private function ppisReadStatus');
+check(strpos($drain, '$errno === 28') !== false && $timedOut !== '' && strpos($timedOut, 'ppisSaveRetry') === false && strpos($timedOut, 'notePpis($run, true') !== false, 'a timed out PPIS batch is counted as sent and is not retried');
+check(strpos($drain, '$http === 500') !== false && strpos($drain, 'PPIS returned 500') !== false, 'an HTTP 500 batch is kept for a later send');
 check(Carry_over_state::ppisVerdict('PIS_INV_CARRY_OVER', 'PIS_INV_CARRY_OVER') === 'accepted', 'a docket already on investigation carry-over is accepted');
 check(Carry_over_state::ppisVerdict('PIS_INV', 'PIS_INV_CARRY_OVER') === 'pending', 'an investigation docket is still waiting to be reclassified');
 check(Carry_over_state::ppisVerdict('MISSING', 'PIS_INV_CARRY_OVER') === 'missing', 'a missing docket is not treated as saved');
